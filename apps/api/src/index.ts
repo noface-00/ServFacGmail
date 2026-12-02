@@ -8,6 +8,7 @@ import { ApiKeysController } from './api-keys.controller.js';
 import { requireApiKey, requireAdmin, enforceAccountScope } from './auth.middleware.js';
 import { auditAccess } from './audit.middleware.js';
 import { globalLimiter, scanLimiter } from './rate-limit.js';
+import { scheduleAuditRetention } from './audit-retention.js';
 import {
   validate,
   validateDownloadPdf,
@@ -89,6 +90,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Start server
 if (process.env.NODE_ENV !== 'test') {
+  scheduleAuditRetention();
   app.listen(port, () => {
     console.log(`===============================================`);
     console.log(`  Gmail Invoice Scanner Service running on port ${port}`);

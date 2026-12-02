@@ -16,12 +16,52 @@ export class PdfNoTextError extends Error {
   }
 }
 
+/** Thrown when a PDF exceeds `MAX_PDF_BYTES` or takes longer than `PDF_PARSE_TIMEOUT_MS` to read. */
+export class PdfTooLargeError extends Error {
+  constructor(detail: string) {
+    super(`PDF is too large to read automatically (${detail})`);
+    this.name = 'PdfTooLargeError';
+  }
+}
+
 const MIN_TEXT_CHARS = 20;
 
+function positiveIntFromEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isInteger(value) && value > 0 ? value : fallback;
+}
+
+/** pdf.js runs on the main thread, so these limits keep one big PDF from stalling every request. */
+export const MAX_PDF_BYTES = positiveIntFromEnv('MAX_PDF_BYTES', 15 * 1024 * 1024);
+export const MAX_PDF_PAGES = positiveIntFromEnv('MAX_PDF_PAGES', 6);
+export const PDF_PARSE_TIMEOUT_MS = positiveIntFromEnv('PDF_PARSE_TIMEOUT_MS', 10_000);
+
+/**
+ * Pages to read from a PDF with `total` pages: all of them up to `MAX_PDF_PAGES`, otherwise the
+ * first two (issuer, number, date) and the last two (totals). `undefined` means every page.
+ */
+export function pagesToRead(total: number, maxPages = MAX_PDF_PAGES): number[] | undefined {
+  if (total <= maxPages) return undefined;
+  return [...new Set([1, 2, total - 1, total])].filter((p) => p >= 1 && p <= total);
+}
+
 export async function extractPdfText(buffer: Buffer): Promise<string> {
+  if (buffer.length > MAX_PDF_BYTES) {
+    throw new PdfTooLargeError(`${(buffer.length / 1024 / 1024).toFixed(1)} MB`);
+  }
   const parser = new PDFParse({ data: new Uint8Array(buffer) });
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new PdfTooLargeError(`took over ${PDF_PARSE_TIMEOUT_MS} ms`)), PDF_PARSE_TIMEOUT_MS);
+    timer.unref?.();
+  });
   try {
-    const result = await parser.getText();
+    const read = async () => {
+      const { total } = await parser.getInfo();
+      const partial = pagesToRead(total);
+      return parser.getText(partial ? { partial } : {});
+    };
+    const result = await Promise.race([read(), timeout]);
     // pdf-parse appends page separators like "-- 1 of 2 --"; drop them.
     const text = (result.text || '').replace(/^-- \d+ of \d+ --$/gm, '').trim();
     if (text.replace(/\s+/g, '').length < MIN_TEXT_CHARS) {
@@ -29,6 +69,7 @@ export async function extractPdfText(buffer: Buffer): Promise<string> {
     }
     return text;
   } finally {
+    clearTimeout(timer);
     await parser.destroy();
   }
 }
