@@ -1,14 +1,23 @@
-import { google, Auth } from 'googleapis';
+import { google, Auth, gmail_v1 } from 'googleapis';
 import * as fs from 'fs';
 import AdmZip from 'adm-zip';
 import * as xml2js from 'xml2js';
-import { extractPdfText, hasMinimumInvoiceFields, parseInvoiceText, PdfNoTextError } from './pdf-invoice.parser.js';
+import {
+  extractPdfText,
+  hasMinimumInvoiceFields,
+  parseInvoiceText,
+  PdfNoTextError,
+  PdfTooLargeError,
+} from './pdf-invoice.parser.js';
+import { GmailReauthRequiredError, mapWithConcurrency, positiveIntFromEnv, SCAN_CONCURRENCY, withRetry } from './gmail.util.js';
 
 export interface ScanRequest {
   authClient: Auth.OAuth2Client;
   supplierEmails?: string[];
   sinceDate?: string; // ISO date string
   q?: string;
+  /** Enables the processed-message cache when the service has one. */
+  accountEmail?: string;
 }
 
 export interface ScanSentRequest {
@@ -53,10 +62,196 @@ export const PDF_NO_TEXT_ERROR = 'PDF has no text layer (scanned image), review 
 /** Reported in `fallidas` when a PDF's text has no total or no issuer/number to identify the invoice. */
 export const PDF_MISSING_FIELDS_ERROR = 'PDF text is missing the total or the RUC/name/invoice number, review this invoice manually';
 
+/** Reported in `fallidas` when a PDF is over `MAX_PDF_BYTES` or takes too long to read. */
+export const PDF_TOO_LARGE_ERROR = 'PDF is too large to read automatically, review this invoice manually';
+
 export interface FailedInvoice {
   messageId: string;
   filename?: string;
   error: string;
+}
+
+export type ScanDirection = 'received' | 'sent';
+
+/** Quality metrics for one scan: how invoices were read and how many need a human. */
+export interface ScanSummary {
+  mensajes: number;
+  xml: number;
+  pdf: number;
+  needsReview: number;
+  duplicados: number;
+  cached: number;
+  fallidas: number;
+  fallidasPorTipo: Record<string, number>;
+}
+
+export interface ScanResult {
+  facturas: ParsedInvoiceData[];
+  fallidas: FailedInvoice[];
+  truncated: boolean;
+  /** Messages answered from the processed-message cache (no Gmail download). */
+  cached: number;
+  resumen: ScanSummary;
+}
+
+/** What one message produced; this is what the processed-message cache stores. */
+export interface ProcessedMessageResult {
+  facturas: ParsedInvoiceData[];
+  fallidas: FailedInvoice[];
+}
+
+interface ProcessedMessage extends ProcessedMessageResult {
+  /** False when a Gmail call failed: the message must be fetched again next time. */
+  cacheable: boolean;
+}
+
+/** Storage for already processed messages (see `invoice-cache.service.ts`). */
+export interface InvoiceCache {
+  getMany(accountEmail: string, direction: ScanDirection, messageIds: string[]): Promise<Map<string, ProcessedMessageResult>>;
+  saveMany(
+    accountEmail: string,
+    direction: ScanDirection,
+    entries: { messageId: string; result: ProcessedMessageResult }[],
+  ): Promise<void>;
+}
+
+/**
+ * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
+ * whenever a parser change should be re-applied to messages that were already scanned.
+ */
+export const PARSER_VERSION = 1;
+
+const MAX_MESSAGES_PER_SCAN = 500;
+
+/** Only what the scan needs from `messages.get` (headers and the attachment tree). */
+const MESSAGE_FIELDS = 'id,payload(headers(name,value),filename,mimeType,body/attachmentId,parts)';
+
+/** Limits for ZIP attachments, which are decompressed in memory (zip bomb protection). */
+export const MAX_ZIP_ENTRIES = positiveIntFromEnv('MAX_ZIP_ENTRIES', 50);
+export const MAX_ZIP_UNCOMPRESSED_BYTES = positiveIntFromEnv('MAX_ZIP_UNCOMPRESSED_BYTES', 30 * 1024 * 1024);
+
+interface ZipFile {
+  entryName: string;
+  buffer: Buffer;
+}
+
+/**
+ * Lists the XML and PDF files of a ZIP, refusing archives with too many entries or whose
+ * declared uncompressed size is over `MAX_ZIP_UNCOMPRESSED_BYTES`.
+ */
+export function readZipInvoiceFiles(buffer: Buffer): { xmls: ZipFile[]; pdfs: ZipFile[] } {
+  const entries = new AdmZip(buffer).getEntries().filter((e) => !e.isDirectory);
+  if (entries.length > MAX_ZIP_ENTRIES) {
+    throw new Error(`ZIP has ${entries.length} files, over the limit of ${MAX_ZIP_ENTRIES}`);
+  }
+  const wanted = entries.filter((e) => ['xml', 'pdf'].includes(e.entryName.split('.').pop()?.toLowerCase() || ''));
+  const declared = wanted.reduce((sum, e) => sum + (e.header.size || 0), 0);
+  if (declared > MAX_ZIP_UNCOMPRESSED_BYTES) {
+    throw new Error(`ZIP content is ${(declared / 1024 / 1024).toFixed(1)} MB uncompressed, over the limit`);
+  }
+
+  const xmls: ZipFile[] = [];
+  const pdfs: ZipFile[] = [];
+  for (const entry of wanted) {
+    const data = entry.getData();
+    if (data.length > MAX_ZIP_UNCOMPRESSED_BYTES) {
+      throw new Error(`ZIP entry ${entry.entryName} is larger than declared, refusing it`);
+    }
+    const ext = entry.entryName.split('.').pop()?.toLowerCase();
+    (ext === 'xml' ? xmls : pdfs).push({ entryName: entry.entryName, buffer: data });
+  }
+  return { xmls, pdfs };
+}
+
+/**
+ * Identity of an invoice across messages: the real access key / UUID, or issuer + number.
+ * `undefined` when neither is known (such invoices are never treated as duplicates).
+ */
+export function invoiceKey(inv: ParsedInvoiceData): string | undefined {
+  if (inv.claveAcceso) return `clave:${inv.claveAcceso.trim().toUpperCase()}`;
+  if (inv.supplierRuc && inv.numeroFactura) {
+    return `num:${inv.supplierRuc.replace(/\W/g, '').toUpperCase()}:${inv.numeroFactura.replace(/\s/g, '').toUpperCase()}`;
+  }
+  return undefined;
+}
+
+/**
+ * Drops repeated invoices (forwarded emails, the same invoice loose and inside a ZIP), keeping
+ * the first occurrence unless a later one comes from the XML and the kept one from the PDF.
+ */
+export function dedupeInvoices(facturas: ParsedInvoiceData[]): { unique: ParsedInvoiceData[]; duplicados: number } {
+  const unique: ParsedInvoiceData[] = [];
+  const indexByKey = new Map<string, number>();
+  let duplicados = 0;
+  for (const inv of facturas) {
+    const key = invoiceKey(inv);
+    if (!key) {
+      unique.push(inv);
+      continue;
+    }
+    const existing = indexByKey.get(key);
+    if (existing === undefined) {
+      indexByKey.set(key, unique.length);
+      unique.push(inv);
+      continue;
+    }
+    duplicados++;
+    if (unique[existing].origen === 'pdf' && inv.origen === 'xml') unique[existing] = inv;
+  }
+  return { unique, duplicados };
+}
+
+/** Groups failure messages into stable categories for the summary. */
+function failureType(error: string): string {
+  if (error === PDF_NO_TEXT_ERROR) return 'pdfSinTexto';
+  if (error === PDF_MISSING_FIELDS_ERROR) return 'pdfSinCampos';
+  if (error.startsWith(PDF_TOO_LARGE_ERROR)) return 'pdfDemasiadoGrande';
+  if (error.startsWith('Failed to read PDF')) return 'pdfIlegible';
+  if (/XML/.test(error)) return 'xmlInvalido';
+  if (/ZIP/.test(error)) return 'zipInvalido';
+  if (error.startsWith('Failed to retrieve details')) return 'gmail';
+  return 'otro';
+}
+
+function summarize(
+  mensajes: number,
+  facturas: ParsedInvoiceData[],
+  fallidas: FailedInvoice[],
+  duplicados: number,
+  cached: number,
+): ScanSummary {
+  const fallidasPorTipo: Record<string, number> = {};
+  for (const f of fallidas) {
+    const type = failureType(f.error);
+    fallidasPorTipo[type] = (fallidasPorTipo[type] || 0) + 1;
+  }
+  return {
+    mensajes,
+    xml: facturas.filter((f) => f.origen === 'xml').length,
+    pdf: facturas.filter((f) => f.origen === 'pdf').length,
+    needsReview: facturas.filter((f) => f.needsReview).length,
+    duplicados,
+    cached,
+    fallidas: fallidas.length,
+    fallidasPorTipo,
+  };
+}
+
+/**
+ * Normalizes an XML date to `YYYY-MM-DD`: drops the time of ISO date-times and turns the
+ * `dd/mm/yyyy` (or `dd-mm-yyyy`) form into ISO. Anything else is returned unchanged.
+ */
+export function normalizeDate(raw: string): string {
+  const value = raw.trim();
+  const iso = value.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s].*)?$/);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = value.match(/^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  return value;
+}
+
+function emptyScanResult(): ScanResult {
+  return { facturas: [], fallidas: [], truncated: false, cached: 0, resumen: summarize(0, [], [], 0, 0) };
 }
 
 export interface ScanResponseItem {
@@ -72,6 +267,9 @@ export interface ScanResponseItem {
 }
 
 export class ScannerService {
+  /** Without a cache every scan downloads and parses every matching message. */
+  constructor(private readonly cache?: InvoiceCache) {}
+
   /**
    * Helper to safely extract string text from xml2js nodes (handling both raw strings and nodes with attributes)
    */
@@ -412,644 +610,354 @@ export class ScannerService {
     }
   }
 
-  // NOTA: el bloque de procesamiento de adjuntos (paginación, XML/ZIP/PDF) está duplicado
-  // intencionalmente en scanSent() — replicar ahí cualquier cambio a esta lógica.
-  public async scan(req: ScanRequest): Promise<{ facturas: ParsedInvoiceData[]; fallidas: FailedInvoice[]; truncated: boolean }> {
-    if (!req.q && (!req.supplierEmails || req.supplierEmails.length === 0)) {
-      return { facturas: [], fallidas: [], truncated: false };
-    }
-
-    const gmail = google.gmail({ version: 'v1', auth: req.authClient });
-    const results: ParsedInvoiceData[] = [];
-    const fallidas: FailedInvoice[] = [];
-
-    let query = '';
-    if (req.q) {
-      query = req.q;
-    } else {
-      // Formulate search date (default to 30 days ago if not provided)
-      let afterQuery = '';
-      if (req.sinceDate) {
-        const date = new Date(req.sinceDate);
-        const yyyy = date.getUTCFullYear();
-        const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(date.getUTCDate()).padStart(2, '0');
-        afterQuery = ` after:${yyyy}/${mm}/${dd}`;
-      } else {
-        const date = new Date();
-        date.setUTCDate(date.getUTCDate() - 30); // 30 days ago
-        const yyyy = date.getUTCFullYear();
-        const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(date.getUTCDate()).padStart(2, '0');
-        afterQuery = ` after:${yyyy}/${mm}/${dd}`;
-      }
-
-      // Build the query: ((from:email1 OR from:email2 ...) OR (to:email1 OR to:email2 ...)) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
-      const fromList = req.supplierEmails!.map((email) => `from:${email}`).join(' OR ');
-      const toList = req.supplierEmails!.map((email) => `to:${email}`).join(' OR ');
-      query = `((${fromList}) OR (${toList})) has:attachment {filename:pdf filename:xml filename:zip}${afterQuery}`;
-    }
-    
-    console.log(`Searching Gmail with query: "${query}"`);
-
-    // Fetch messages list with pagination
-    let allMessages: any[] = [];
-    let pageToken: string | undefined = undefined;
-    let truncated = false;
-    const MAX_MESSAGES_PER_SCAN = 500;
-
-    try {
-      do {
-        const response: any = await gmail.users.messages.list({
-          userId: 'me',
-          q: query,
-          maxResults: 500,
-          pageToken,
-        });
-        if (response.data.messages) {
-          allMessages.push(...response.data.messages);
-        }
-        pageToken = response.data.nextPageToken || undefined;
-
-        if (allMessages.length >= MAX_MESSAGES_PER_SCAN) {
-          truncated = true;
-          break;
-        }
-      } while (pageToken);
-      console.log(`Encontrados ${allMessages.length} mensajes${truncated ? ' (truncado, hay más)' : ''}`);
-    } catch (listError: any) {
-      console.error('Failed to list Gmail messages:', listError);
-      throw listError;
-    }
-
-    if (allMessages.length === 0) {
-      console.log('No messages found matching search criteria.');
-      return { facturas: [], fallidas: [], truncated: false };
-    }
-
-    // For each message, fetch details and download attachments
-    for (const msgRef of allMessages) {
-      if (!msgRef.id) continue;
-
-      try {
-        const msg = await gmail.users.messages.get({
-          userId: 'me',
-          id: msgRef.id,
-        });
-
-        // Extract sender email from From header
-        const headers = msg.data.payload?.headers || [];
-        const fromHeader = headers.find(h => h.name?.toLowerCase() === 'from')?.value || '';
-        const emailMatch = fromHeader.match(/<([^>]+)>/);
-        const senderEmail = emailMatch ? emailMatch[1].trim().toLowerCase() : fromHeader.trim().toLowerCase();
-
-        // Collect all potential attachments of interest from payload
-        const attachments: { filename: string; attachmentId: string; mimeType: string }[] = [];
-        const collectAttachments = (parts: any[]) => {
-          for (const part of parts) {
-            const filename = part.filename;
-            const attachmentId = part.body?.attachmentId;
-            if (part.parts && part.parts.length > 0) {
-              collectAttachments(part.parts);
-            }
-            if (filename && attachmentId) {
-              const ext = filename.split('.').pop()?.toLowerCase();
-              const allowedExtensions = ['pdf', 'xml', 'zip'];
-              if (ext && allowedExtensions.includes(ext)) {
-                attachments.push({ filename, attachmentId, mimeType: part.mimeType || '' });
-              }
-            }
-          }
-        };
-
-        if (msg.data.payload?.parts) {
-          collectAttachments(msg.data.payload.parts);
-        } else if (msg.data.payload?.body?.attachmentId) {
-          collectAttachments([msg.data.payload]);
-        }
-
-        if (attachments.length === 0) continue;
-
-        const messageInvoices: ParsedInvoiceData[] = [];
-        let hasSuccessfulXml = false;
-
-        const xmlAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'xml');
-        const zipAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'zip');
-        const pdfAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'pdf');
-
-        // 1. Process direct XML files first
-        for (const att of xmlAttachments) {
-          try {
-            const attachment = await gmail.users.messages.attachments.get({
-              userId: 'me',
-              messageId: msgRef.id!,
-              id: att.attachmentId,
-            });
-            const dataBase64Url = attachment.data.data;
-            if (dataBase64Url) {
-              const buffer = Buffer.from(dataBase64Url, 'base64');
-              const xmlContent = buffer.toString('utf-8');
-              const parsedData = await this.parseXMLInvoice(xmlContent);
-              if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                parsedData.messageId = msgRef.id;
-                parsedData.attachmentId = att.attachmentId;
-                parsedData.filename = att.filename;
-                parsedData.senderEmail = senderEmail;
-                if (!parsedData.claveAcceso) {
-                  parsedData.claveAcceso = msgRef.id;
-                }
-                messageInvoices.push(parsedData);
-                hasSuccessfulXml = true;
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'XML data is missing RUC, name or total',
-                });
-              }
-            } else {
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: 'Attachment data is empty',
-              });
-            }
-          } catch (err: any) {
-            console.error(`Failed to process direct XML attachment ${att.filename}:`, err);
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: err.message || String(err),
-            });
-          }
-        }
-
-        // 2. Process ZIP files (extracting content, parsing XMLs inside them first)
-        const extractedZips: {
-          zipFilename: string;
-          attachmentId: string;
-          xmls: { entryName: string; buffer: Buffer }[];
-          pdfs: { entryName: string; buffer: Buffer }[];
-        }[] = [];
-
-        for (const att of zipAttachments) {
-          try {
-            const attachment = await gmail.users.messages.attachments.get({
-              userId: 'me',
-              messageId: msgRef.id!,
-              id: att.attachmentId,
-            });
-            const dataBase64Url = attachment.data.data;
-            if (dataBase64Url) {
-              const buffer = Buffer.from(dataBase64Url, 'base64');
-              const zip = new AdmZip(buffer);
-              const zipEntries = zip.getEntries();
-              
-              const xmls: { entryName: string; buffer: Buffer }[] = [];
-              const pdfs: { entryName: string; buffer: Buffer }[] = [];
-
-              for (const entry of zipEntries) {
-                if (entry.isDirectory) continue;
-                const zipFilename = entry.entryName.split('/').pop() || entry.entryName;
-                const zipExt = zipFilename.split('.').pop()?.toLowerCase();
-                if (zipExt === 'xml') {
-                  xmls.push({ entryName: entry.entryName, buffer: entry.getData() });
-                } else if (zipExt === 'pdf') {
-                  pdfs.push({ entryName: entry.entryName, buffer: entry.getData() });
-                }
-              }
-
-              extractedZips.push({ zipFilename: att.filename, attachmentId: att.attachmentId, xmls, pdfs });
-
-              if (xmls.length === 0 && pdfs.length === 0) {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'ZIP file contains no XML or PDF files',
-                });
-              }
-
-              // Parse XML files found in the ZIP
-              for (const xmlFile of xmls) {
-                try {
-                  const xmlContent = xmlFile.buffer.toString('utf-8');
-                  const parsedData = await this.parseXMLInvoice(xmlContent);
-                  if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                    parsedData.messageId = msgRef.id;
-                    parsedData.attachmentId = att.attachmentId;
-                    parsedData.filename = xmlFile.entryName.split('/').pop() || xmlFile.entryName;
-                    parsedData.senderEmail = senderEmail;
-                    if (!parsedData.claveAcceso) {
-                      parsedData.claveAcceso = msgRef.id;
-                    }
-                    messageInvoices.push(parsedData);
-                    hasSuccessfulXml = true;
-                  } else {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: `${att.filename}/${xmlFile.entryName}`,
-                      error: 'XML inside ZIP is missing RUC, name or total',
-                    });
-                  }
-                } catch (xmlErr: any) {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: `${att.filename}/${xmlFile.entryName}`,
-                    error: `Failed to parse XML inside ZIP: ${xmlErr.message || String(xmlErr)}`,
-                  });
-                }
-              }
-            } else {
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: 'ZIP attachment data is empty',
-              });
-            }
-          } catch (err: any) {
-            console.error(`Failed to process ZIP attachment ${att.filename}:`, err);
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: err.message || String(err),
-            });
-          }
-        }
-
-        // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
-        //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
-        if (!hasSuccessfulXml) {
-          const meta = { senderEmail };
-          for (const extZip of extractedZips) {
-            for (const pdfFile of extZip.pdfs) {
-              await this.readPdfInvoice(pdfFile.buffer, {
-                messageId: msgRef.id!,
-                attachmentId: extZip.attachmentId,
-                filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
-                reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                ...meta,
-              }, messageInvoices, fallidas);
-            }
-          }
-
-          for (const att of pdfAttachments) {
-            try {
-              const attachment = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: msgRef.id!,
-                id: att.attachmentId,
-              });
-              const dataBase64Url = attachment.data.data;
-              if (!dataBase64Url) {
-                fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: 'Attachment data is empty' });
-                continue;
-              }
-              await this.readPdfInvoice(Buffer.from(dataBase64Url, 'base64'), {
-                messageId: msgRef.id!,
-                attachmentId: att.attachmentId,
-                filename: att.filename,
-                reportedFilename: att.filename,
-                ...meta,
-              }, messageInvoices, fallidas);
-            } catch (err: any) {
-              console.error(`Failed to download PDF attachment ${att.filename}:`, err);
-              fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: err.message || String(err) });
-            }
-          }
-        }
-
-        results.push(...messageInvoices);
-      } catch (msgError: any) {
-        console.error(`Failed to retrieve details for message ID ${msgRef.id}:`, msgError);
-        fallidas.push({
-          messageId: msgRef.id,
-          error: `Failed to retrieve details: ${msgError.message || String(msgError)}`,
-        });
-      }
-    }
-
-    return { facturas: results, fallidas, truncated };
+  /** Builds `after:YYYY/MM/DD` from `sinceDate`, defaulting to 30 days ago. */
+  private afterQuery(sinceDate?: string): string {
+    const date = sinceDate ? new Date(sinceDate) : new Date();
+    if (!sinceDate) date.setUTCDate(date.getUTCDate() - 30);
+    const yyyy = date.getUTCFullYear();
+    const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(date.getUTCDate()).padStart(2, '0');
+    return ` after:${yyyy}/${mm}/${dd}`;
   }
 
-  // NOTA: el bloque de procesamiento de adjuntos (paginación, XML/ZIP/PDF) está duplicado
-  // intencionalmente de scan() — replicar ahí cualquier cambio a esta lógica.
-  public async scanSent(req: ScanSentRequest): Promise<{ facturas: ParsedInvoiceData[]; fallidas: FailedInvoice[]; truncated: boolean }> {
+  public async scan(req: ScanRequest): Promise<ScanResult> {
+    if (!req.q && (!req.supplierEmails || req.supplierEmails.length === 0)) {
+      return emptyScanResult();
+    }
+
+    let query = req.q || '';
+    if (!query) {
+      // ((from:email1 OR from:email2 ...) OR (to:email1 OR to:email2 ...)) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
+      const fromList = req.supplierEmails!.map((email) => `from:${email}`).join(' OR ');
+      const toList = req.supplierEmails!.map((email) => `to:${email}`).join(' OR ');
+      query = `((${fromList}) OR (${toList})) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
+    }
+
+    return this.runScan({ authClient: req.authClient, query, direction: 'received', accountEmail: req.accountEmail });
+  }
+
+  public async scanSent(req: ScanSentRequest): Promise<ScanResult> {
     if (!req.q && (!req.clientEmails || req.clientEmails.length === 0)) {
-      return { facturas: [], fallidas: [], truncated: false };
+      return emptyScanResult();
     }
 
-    const gmail = google.gmail({ version: 'v1', auth: req.authClient });
-    const results: ParsedInvoiceData[] = [];
-    const fallidas: FailedInvoice[] = [];
-
-    let query = '';
-    if (req.q) {
-      query = req.q;
-    } else {
-      // Formulate search date (default to 30 days ago if not provided)
-      let afterQuery = '';
-      if (req.sinceDate) {
-        const date = new Date(req.sinceDate);
-        const yyyy = date.getUTCFullYear();
-        const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(date.getUTCDate()).padStart(2, '0');
-        afterQuery = ` after:${yyyy}/${mm}/${dd}`;
-      } else {
-        const date = new Date();
-        date.setUTCDate(date.getUTCDate() - 30); // 30 days ago
-        const yyyy = date.getUTCFullYear();
-        const mm = String(date.getUTCMonth() + 1).padStart(2, '0');
-        const dd = String(date.getUTCDate()).padStart(2, '0');
-        afterQuery = ` after:${yyyy}/${mm}/${dd}`;
-      }
-
-      // Build the query: in:sent (to:email1 OR to:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
+    let query = req.q || '';
+    if (!query) {
+      // in:sent (to:email1 OR to:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
       const toList = req.clientEmails!.map((email) => `to:${email}`).join(' OR ');
-      query = `in:sent (${toList}) has:attachment {filename:pdf filename:xml filename:zip}${afterQuery}`;
+      query = `in:sent (${toList}) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
     }
 
-    console.log(`Searching Gmail (sent) with query: "${query}"`);
+    return this.runScan({ authClient: req.authClient, query, direction: 'sent', accountEmail: req.accountEmail });
+  }
 
-    // Fetch messages list with pagination
-    let allMessages: any[] = [];
+  /** Lists the matching messages (paginated, capped at `MAX_MESSAGES_PER_SCAN`). */
+  private async listMessages(gmail: gmail_v1.Gmail, query: string, direction: ScanDirection) {
+    const messages: gmail_v1.Schema$Message[] = [];
     let pageToken: string | undefined = undefined;
     let truncated = false;
-    const MAX_MESSAGES_PER_SCAN = 500;
 
     try {
       do {
-        const response: any = await gmail.users.messages.list({
+        const response: any = await withRetry(() => gmail.users.messages.list({
           userId: 'me',
           q: query,
           maxResults: 500,
           pageToken,
-        });
+        }));
         if (response.data.messages) {
-          allMessages.push(...response.data.messages);
+          messages.push(...response.data.messages);
         }
         pageToken = response.data.nextPageToken || undefined;
 
-        if (allMessages.length >= MAX_MESSAGES_PER_SCAN) {
+        if (messages.length >= MAX_MESSAGES_PER_SCAN) {
           truncated = true;
           break;
         }
       } while (pageToken);
-      console.log(`Encontrados ${allMessages.length} mensajes enviados${truncated ? ' (truncado, hay más)' : ''}`);
+      console.log(`Encontrados ${messages.length} mensajes${direction === 'sent' ? ' enviados' : ''}${truncated ? ' (truncado, hay más)' : ''}`);
     } catch (listError: any) {
-      console.error('Failed to list Gmail sent messages:', listError);
+      console.error(`Failed to list Gmail ${direction === 'sent' ? 'sent ' : ''}messages:`, listError);
       throw listError;
     }
 
-    if (allMessages.length === 0) {
-      console.log('No sent messages found matching search criteria.');
-      return { facturas: [], fallidas: [], truncated: false };
+    return { messages, truncated };
+  }
+
+  /**
+   * The shared scan flow: list → split cached/new → process new messages with bounded
+   * concurrency → cache deterministic results → dedupe → summary.
+   */
+  private async runScan(params: {
+    authClient: Auth.OAuth2Client;
+    query: string;
+    direction: ScanDirection;
+    accountEmail?: string;
+  }): Promise<ScanResult> {
+    const startedAt = Date.now();
+    const { authClient, query, direction, accountEmail } = params;
+    const gmail = google.gmail({ version: 'v1', auth: authClient });
+
+    console.log(`Searching Gmail${direction === 'sent' ? ' (sent)' : ''} with query: "${query}"`);
+    const { messages, truncated } = await this.listMessages(gmail, query, direction);
+
+    const ids = messages.map((m) => m.id).filter((id): id is string => !!id);
+    if (ids.length === 0) {
+      console.log(`No ${direction === 'sent' ? 'sent ' : ''}messages found matching search criteria.`);
+      return emptyScanResult();
     }
 
-    // For each message, fetch details and download attachments
-    for (const msgRef of allMessages) {
-      if (!msgRef.id) continue;
-
+    const useCache = !!(this.cache && accountEmail);
+    let cachedResults = new Map<string, ProcessedMessageResult>();
+    if (useCache) {
       try {
-        const msg = await gmail.users.messages.get({
-          userId: 'me',
-          id: msgRef.id,
-        });
-
-        // Extract recipient email from To header (first recipient if multiple)
-        const headers = msg.data.payload?.headers || [];
-        const toHeader = headers.find(h => h.name?.toLowerCase() === 'to')?.value || '';
-        const emailMatch = toHeader.match(/<([^>]+)>/);
-        const recipientEmail = emailMatch ? emailMatch[1].trim().toLowerCase() : toHeader.trim().toLowerCase();
-        const senderEmail = req.accountEmail;
-
-        // Collect all potential attachments of interest from payload
-        const attachments: { filename: string; attachmentId: string; mimeType: string }[] = [];
-        const collectAttachments = (parts: any[]) => {
-          for (const part of parts) {
-            const filename = part.filename;
-            const attachmentId = part.body?.attachmentId;
-            if (part.parts && part.parts.length > 0) {
-              collectAttachments(part.parts);
-            }
-            if (filename && attachmentId) {
-              const ext = filename.split('.').pop()?.toLowerCase();
-              const allowedExtensions = ['pdf', 'xml', 'zip'];
-              if (ext && allowedExtensions.includes(ext)) {
-                attachments.push({ filename, attachmentId, mimeType: part.mimeType || '' });
-              }
-            }
-          }
-        };
-
-        if (msg.data.payload?.parts) {
-          collectAttachments(msg.data.payload.parts);
-        } else if (msg.data.payload?.body?.attachmentId) {
-          collectAttachments([msg.data.payload]);
-        }
-
-        if (attachments.length === 0) continue;
-
-        const messageInvoices: ParsedInvoiceData[] = [];
-        let hasSuccessfulXml = false;
-
-        const xmlAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'xml');
-        const zipAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'zip');
-        const pdfAttachments = attachments.filter(a => a.filename.split('.').pop()?.toLowerCase() === 'pdf');
-
-        // 1. Process direct XML files first
-        for (const att of xmlAttachments) {
-          try {
-            const attachment = await gmail.users.messages.attachments.get({
-              userId: 'me',
-              messageId: msgRef.id!,
-              id: att.attachmentId,
-            });
-            const dataBase64Url = attachment.data.data;
-            if (dataBase64Url) {
-              const buffer = Buffer.from(dataBase64Url, 'base64');
-              const xmlContent = buffer.toString('utf-8');
-              const parsedData = await this.parseXMLInvoice(xmlContent);
-              if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                parsedData.messageId = msgRef.id;
-                parsedData.attachmentId = att.attachmentId;
-                parsedData.filename = att.filename;
-                parsedData.senderEmail = senderEmail;
-                parsedData.recipientEmail = recipientEmail;
-                if (!parsedData.claveAcceso) {
-                  parsedData.claveAcceso = msgRef.id;
-                }
-                messageInvoices.push(parsedData);
-                hasSuccessfulXml = true;
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'XML data is missing RUC, name or total',
-                });
-              }
-            } else {
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: 'Attachment data is empty',
-              });
-            }
-          } catch (err: any) {
-            console.error(`Failed to process direct XML attachment ${att.filename}:`, err);
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: err.message || String(err),
-            });
-          }
-        }
-
-        // 2. Process ZIP files (extracting content, parsing XMLs inside them first)
-        const extractedZips: {
-          zipFilename: string;
-          attachmentId: string;
-          xmls: { entryName: string; buffer: Buffer }[];
-          pdfs: { entryName: string; buffer: Buffer }[];
-        }[] = [];
-
-        for (const att of zipAttachments) {
-          try {
-            const attachment = await gmail.users.messages.attachments.get({
-              userId: 'me',
-              messageId: msgRef.id!,
-              id: att.attachmentId,
-            });
-            const dataBase64Url = attachment.data.data;
-            if (dataBase64Url) {
-              const buffer = Buffer.from(dataBase64Url, 'base64');
-              const zip = new AdmZip(buffer);
-              const zipEntries = zip.getEntries();
-
-              const xmls: { entryName: string; buffer: Buffer }[] = [];
-              const pdfs: { entryName: string; buffer: Buffer }[] = [];
-
-              for (const entry of zipEntries) {
-                if (entry.isDirectory) continue;
-                const zipFilename = entry.entryName.split('/').pop() || entry.entryName;
-                const zipExt = zipFilename.split('.').pop()?.toLowerCase();
-                if (zipExt === 'xml') {
-                  xmls.push({ entryName: entry.entryName, buffer: entry.getData() });
-                } else if (zipExt === 'pdf') {
-                  pdfs.push({ entryName: entry.entryName, buffer: entry.getData() });
-                }
-              }
-
-              extractedZips.push({ zipFilename: att.filename, attachmentId: att.attachmentId, xmls, pdfs });
-
-              if (xmls.length === 0 && pdfs.length === 0) {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'ZIP file contains no XML or PDF files',
-                });
-              }
-
-              // Parse XML files found in the ZIP
-              for (const xmlFile of xmls) {
-                try {
-                  const xmlContent = xmlFile.buffer.toString('utf-8');
-                  const parsedData = await this.parseXMLInvoice(xmlContent);
-                  if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                    parsedData.messageId = msgRef.id;
-                    parsedData.attachmentId = att.attachmentId;
-                    parsedData.filename = xmlFile.entryName.split('/').pop() || xmlFile.entryName;
-                    parsedData.senderEmail = senderEmail;
-                    parsedData.recipientEmail = recipientEmail;
-                    if (!parsedData.claveAcceso) {
-                      parsedData.claveAcceso = msgRef.id;
-                    }
-                    messageInvoices.push(parsedData);
-                    hasSuccessfulXml = true;
-                  } else {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: `${att.filename}/${xmlFile.entryName}`,
-                      error: 'XML inside ZIP is missing RUC, name or total',
-                    });
-                  }
-                } catch (xmlErr: any) {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: `${att.filename}/${xmlFile.entryName}`,
-                    error: `Failed to parse XML inside ZIP: ${xmlErr.message || String(xmlErr)}`,
-                  });
-                }
-              }
-            } else {
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: 'ZIP attachment data is empty',
-              });
-            }
-          } catch (err: any) {
-            console.error(`Failed to process ZIP attachment ${att.filename}:`, err);
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: err.message || String(err),
-            });
-          }
-        }
-
-        // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
-        //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
-        if (!hasSuccessfulXml) {
-          const meta = { senderEmail, recipientEmail };
-          for (const extZip of extractedZips) {
-            for (const pdfFile of extZip.pdfs) {
-              await this.readPdfInvoice(pdfFile.buffer, {
-                messageId: msgRef.id!,
-                attachmentId: extZip.attachmentId,
-                filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
-                reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                ...meta,
-              }, messageInvoices, fallidas);
-            }
-          }
-
-          for (const att of pdfAttachments) {
-            try {
-              const attachment = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: msgRef.id!,
-                id: att.attachmentId,
-              });
-              const dataBase64Url = attachment.data.data;
-              if (!dataBase64Url) {
-                fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: 'Attachment data is empty' });
-                continue;
-              }
-              await this.readPdfInvoice(Buffer.from(dataBase64Url, 'base64'), {
-                messageId: msgRef.id!,
-                attachmentId: att.attachmentId,
-                filename: att.filename,
-                reportedFilename: att.filename,
-                ...meta,
-              }, messageInvoices, fallidas);
-            } catch (err: any) {
-              console.error(`Failed to download PDF attachment ${att.filename}:`, err);
-              fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: err.message || String(err) });
-            }
-          }
-        }
-
-        results.push(...messageInvoices);
-      } catch (msgError: any) {
-        console.error(`Failed to retrieve details for message ID ${msgRef.id}:`, msgError);
-        fallidas.push({
-          messageId: msgRef.id,
-          error: `Failed to retrieve details: ${msgError.message || String(msgError)}`,
-        });
+        cachedResults = await this.cache!.getMany(accountEmail!, direction, ids);
+      } catch (err) {
+        console.error('Failed to read the processed-message cache, scanning everything:', err);
       }
     }
 
-    return { facturas: results, fallidas, truncated };
+    const pending = ids.filter((id) => !cachedResults.has(id));
+    const processed = await mapWithConcurrency(pending, SCAN_CONCURRENCY, (id) =>
+      this.processMessage(gmail, id, direction, accountEmail),
+    );
+    const processedById = new Map(pending.map((id, i) => [id, processed[i]]));
+
+    if (useCache) {
+      const toSave = pending
+        .filter((id) => processedById.get(id)!.cacheable)
+        .map((id) => {
+          const { facturas, fallidas } = processedById.get(id)!;
+          return { messageId: id, result: { facturas, fallidas } };
+        });
+      if (toSave.length > 0) {
+        try {
+          await this.cache!.saveMany(accountEmail!, direction, toSave);
+        } catch (err) {
+          console.error('Failed to save the processed-message cache:', err);
+        }
+      }
+    }
+
+    // Keep Gmail's order (newest first) whether a message came from the cache or not.
+    const facturas: ParsedInvoiceData[] = [];
+    const fallidas: FailedInvoice[] = [];
+    for (const id of ids) {
+      const result = cachedResults.get(id) ?? processedById.get(id)!;
+      facturas.push(...result.facturas);
+      fallidas.push(...result.fallidas);
+    }
+
+    const { unique, duplicados } = dedupeInvoices(facturas);
+    const resumen = summarize(ids.length, unique, fallidas, duplicados, cachedResults.size);
+    console.log(
+      `Scan${direction === 'sent' ? ' (sent)' : ''} took ${Date.now() - startedAt} ms: ` +
+        `${ids.length} messages (${cachedResults.size} cached, ${pending.length} fetched), ` +
+        `${resumen.xml} XML, ${resumen.pdf} PDF, ${resumen.needsReview} needsReview, ` +
+        `${duplicados} duplicates, ${fallidas.length} failures`,
+    );
+
+    return { facturas: unique, fallidas, truncated, cached: cachedResults.size, resumen };
+  }
+
+  /**
+   * Downloads and parses the invoice attachments of one message. `cacheable` is false when a
+   * Gmail call failed (transient), so the message is retried on the next scan.
+   */
+  private async processMessage(
+    gmail: gmail_v1.Gmail,
+    messageId: string,
+    direction: ScanDirection,
+    accountEmail?: string,
+  ): Promise<ProcessedMessage> {
+    const messageInvoices: ParsedInvoiceData[] = [];
+    const fallidas: FailedInvoice[] = [];
+    let cacheable = true;
+
+    const download = async (attachmentId: string): Promise<Buffer | undefined> => {
+      try {
+        const attachment = await withRetry(() => gmail.users.messages.attachments.get({
+          userId: 'me',
+          messageId,
+          id: attachmentId,
+        }));
+        const dataBase64Url = attachment.data.data;
+        return dataBase64Url ? Buffer.from(dataBase64Url, 'base64') : undefined;
+      } catch (err) {
+        cacheable = false;
+        throw err;
+      }
+    };
+
+    try {
+      const msg = await withRetry(() => gmail.users.messages.get({
+        userId: 'me',
+        id: messageId,
+        fields: MESSAGE_FIELDS,
+      }));
+
+      const headers = msg.data.payload?.headers || [];
+      // Received: the sender is the From address. Sent: the account sent it and the
+      // recipient is the (first) To address.
+      const headerEmail = (name: string) => {
+        const value = headers.find((h) => h.name?.toLowerCase() === name)?.value || '';
+        const match = value.match(/<([^>]+)>/);
+        return match ? match[1].trim().toLowerCase() : value.trim().toLowerCase();
+      };
+      const senderEmail = direction === 'sent' ? accountEmail : headerEmail('from');
+      const recipientEmail = direction === 'sent' ? headerEmail('to') : undefined;
+      const meta = { senderEmail, recipientEmail };
+      const tag = (data: ParsedInvoiceData, attachmentId: string, filename: string) => {
+        data.messageId = messageId;
+        data.attachmentId = attachmentId;
+        data.filename = filename;
+        data.senderEmail = senderEmail;
+        if (recipientEmail) data.recipientEmail = recipientEmail;
+        return data;
+      };
+
+      // Collect all potential attachments of interest from payload
+      const attachments: { filename: string; attachmentId: string; mimeType: string }[] = [];
+      const collectAttachments = (parts: any[]) => {
+        for (const part of parts) {
+          const filename = part.filename;
+          const attachmentId = part.body?.attachmentId;
+          if (part.parts && part.parts.length > 0) {
+            collectAttachments(part.parts);
+          }
+          if (filename && attachmentId) {
+            const ext = filename.split('.').pop()?.toLowerCase();
+            if (ext && ['pdf', 'xml', 'zip'].includes(ext)) {
+              attachments.push({ filename, attachmentId, mimeType: part.mimeType || '' });
+            }
+          }
+        }
+      };
+
+      if (msg.data.payload?.parts) {
+        collectAttachments(msg.data.payload.parts);
+      } else if (msg.data.payload?.body?.attachmentId) {
+        collectAttachments([msg.data.payload]);
+      }
+
+      if (attachments.length === 0) return { facturas: [], fallidas: [], cacheable };
+
+      let hasSuccessfulXml = false;
+      const byExt = (ext: string) => attachments.filter((a) => a.filename.split('.').pop()?.toLowerCase() === ext);
+
+      // 1. Direct XML files first
+      for (const att of byExt('xml')) {
+        try {
+          const buffer = await download(att.attachmentId);
+          if (!buffer) {
+            fallidas.push({ messageId, filename: att.filename, error: 'Attachment data is empty' });
+            continue;
+          }
+          const parsedData = await this.parseXMLInvoice(buffer.toString('utf-8'));
+          if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
+            messageInvoices.push(tag(parsedData, att.attachmentId, att.filename));
+            hasSuccessfulXml = true;
+          } else {
+            fallidas.push({ messageId, filename: att.filename, error: 'XML data is missing RUC, name or total' });
+          }
+        } catch (err: any) {
+          if (err instanceof GmailReauthRequiredError) throw err;
+          console.error(`Failed to process direct XML attachment ${att.filename}:`, err);
+          fallidas.push({ messageId, filename: att.filename, error: err.message || String(err) });
+        }
+      }
+
+      // 2. ZIP files: extract, parse the XMLs inside first and keep the PDFs for step 3
+      const extractedZips: { zipFilename: string; attachmentId: string; pdfs: ZipFile[] }[] = [];
+      for (const att of byExt('zip')) {
+        try {
+          const buffer = await download(att.attachmentId);
+          if (!buffer) {
+            fallidas.push({ messageId, filename: att.filename, error: 'ZIP attachment data is empty' });
+            continue;
+          }
+          const { xmls, pdfs } = readZipInvoiceFiles(buffer);
+          extractedZips.push({ zipFilename: att.filename, attachmentId: att.attachmentId, pdfs });
+
+          if (xmls.length === 0 && pdfs.length === 0) {
+            fallidas.push({ messageId, filename: att.filename, error: 'ZIP file contains no XML or PDF files' });
+          }
+
+          for (const xmlFile of xmls) {
+            try {
+              const parsedData = await this.parseXMLInvoice(xmlFile.buffer.toString('utf-8'));
+              if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
+                messageInvoices.push(tag(parsedData, att.attachmentId, xmlFile.entryName.split('/').pop() || xmlFile.entryName));
+                hasSuccessfulXml = true;
+              } else {
+                fallidas.push({
+                  messageId,
+                  filename: `${att.filename}/${xmlFile.entryName}`,
+                  error: 'XML inside ZIP is missing RUC, name or total',
+                });
+              }
+            } catch (xmlErr: any) {
+              fallidas.push({
+                messageId,
+                filename: `${att.filename}/${xmlFile.entryName}`,
+                error: `Failed to parse XML inside ZIP: ${xmlErr.message || String(xmlErr)}`,
+              });
+            }
+          }
+        } catch (err: any) {
+          if (err instanceof GmailReauthRequiredError) throw err;
+          console.error(`Failed to process ZIP attachment ${att.filename}:`, err);
+          fallidas.push({ messageId, filename: att.filename, error: err.message || String(err) });
+        }
+      }
+
+      // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
+      //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
+      if (!hasSuccessfulXml) {
+        for (const extZip of extractedZips) {
+          for (const pdfFile of extZip.pdfs) {
+            await this.readPdfInvoice(pdfFile.buffer, {
+              messageId,
+              attachmentId: extZip.attachmentId,
+              filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
+              reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
+              ...meta,
+            }, messageInvoices, fallidas);
+          }
+        }
+
+        for (const att of byExt('pdf')) {
+          try {
+            const buffer = await download(att.attachmentId);
+            if (!buffer) {
+              fallidas.push({ messageId, filename: att.filename, error: 'Attachment data is empty' });
+              continue;
+            }
+            await this.readPdfInvoice(buffer, {
+              messageId,
+              attachmentId: att.attachmentId,
+              filename: att.filename,
+              reportedFilename: att.filename,
+              ...meta,
+            }, messageInvoices, fallidas);
+          } catch (err: any) {
+            if (err instanceof GmailReauthRequiredError) throw err;
+            console.error(`Failed to download PDF attachment ${att.filename}:`, err);
+            fallidas.push({ messageId, filename: att.filename, error: err.message || String(err) });
+          }
+        }
+      }
+
+      return { facturas: messageInvoices, fallidas, cacheable };
+    } catch (msgError: any) {
+      if (msgError instanceof GmailReauthRequiredError) throw msgError;
+      console.error(`Failed to retrieve details for message ID ${messageId}:`, msgError);
+      return {
+        facturas: [],
+        fallidas: [{ messageId, error: `Failed to retrieve details: ${msgError.message || String(msgError)}` }],
+        cacheable: false,
+      };
+    }
   }
 
   /**
@@ -1077,7 +985,6 @@ export class ScannerService {
       }
       const invoice: ParsedInvoiceData = {
         ...parsed,
-        claveAcceso: parsed.claveAcceso || info.messageId,
         messageId: info.messageId,
         attachmentId: info.attachmentId,
         filename: info.filename,
@@ -1088,6 +995,8 @@ export class ScannerService {
     } catch (err: any) {
       if (err instanceof PdfNoTextError) {
         fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_NO_TEXT_ERROR });
+      } else if (err instanceof PdfTooLargeError) {
+        fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: `${PDF_TOO_LARGE_ERROR} (${err.message})` });
       } else {
         console.error(`Failed to read PDF ${info.reportedFilename}:`, err);
         fallidas.push({
@@ -1112,10 +1021,10 @@ export class ScannerService {
     const gmail = google.gmail({ version: 'v1', auth: params.authClient });
 
     // 1. Fetch message details to find the attachment metadata (filename, mimeType)
-    const msg = await gmail.users.messages.get({
+    const msg = await withRetry(() => gmail.users.messages.get({
       userId: 'me',
       id: params.gmailMessageId,
-    });
+    }));
 
 
 
@@ -1328,17 +1237,16 @@ export class ScannerService {
       throw new Error(`No PDF or ZIP attachment found in message ${params.gmailMessageId}`);
     }
 
-    // 3. Handle ZIP files
+    // 3. Handle ZIP files (same size limits as the scan)
     if (ext === 'zip') {
-      const zip = new AdmZip(attachmentBuffer);
-      const zipEntries = zip.getEntries();
-      
-      let pdfEntry: any = null;
+      const { pdfs } = readZipInvoiceFiles(attachmentBuffer);
+
+      let pdfEntry: ZipFile | undefined;
       if (params.targetPdfFilename) {
-        pdfEntry = zipEntries.find(entry => entry.entryName === params.targetPdfFilename || entry.entryName.endsWith('/' + params.targetPdfFilename));
+        pdfEntry = pdfs.find(entry => entry.entryName === params.targetPdfFilename || entry.entryName.endsWith('/' + params.targetPdfFilename));
       } else {
-        // Find first PDF
-        pdfEntry = zipEntries.find(entry => entry.entryName.split('.').pop()?.toLowerCase() === 'pdf');
+        // First PDF
+        pdfEntry = pdfs[0];
       }
 
       if (!pdfEntry) {
@@ -1348,7 +1256,7 @@ export class ScannerService {
       return {
         filename: pdfEntry.entryName.split('/').pop() || pdfEntry.entryName,
         mimeType: 'application/pdf',
-        buffer: pdfEntry.getData(),
+        buffer: pdfEntry.buffer,
       };
     }
 
@@ -1361,6 +1269,7 @@ export class ScannerService {
   }
 
   private cleanParsedData(data: ParsedInvoiceData): ParsedInvoiceData {
+    if (data.fechaEmision) data.fechaEmision = normalizeDate(data.fechaEmision);
     return Object.fromEntries(
       Object.entries(data).filter(([_, v]) => v !== undefined && v !== null)
     ) as ParsedInvoiceData;

@@ -196,7 +196,7 @@ Busca correos de proveedores y clientes autorizados en Gmail (tanto recibidos co
       {
         "messageId": "18f5043bf7e997a3",
         "attachmentId": "ANGjdJ84...",
-        "claveAcceso": "0926202601...", // Identificador único de la factura (o messageId si no tiene XML)
+        "claveAcceso": "0926202601...", // Clave de acceso / UUID / folio real del documento; se omite si el documento no la trae
         "supplierRuc": "76123456-7",
         "supplierName": "Distribuidora de Repuestos SpA",
         "numeroFactura": "001-002-000123456",
@@ -217,9 +217,22 @@ Busca correos de proveedores y clientes autorizados en Gmail (tanto recibidos co
     ],
     "count": 1,
     "fallidas": [],
-    "truncated": false
+    "truncated": false,
+    "cached": 0, // mensajes respondidos desde la caché (sin volver a descargarlos de Gmail)
+    "resumen": {
+      "mensajes": 1, "xml": 1, "pdf": 0, "needsReview": 0,
+      "duplicados": 0, "cached": 0, "fallidas": 0, "fallidasPorTipo": {}
+    }
   }
   ```
+
+* **Calidad y eficiencia del escaneo** (igual en `/scan-sent`):
+  * **Caché:** cada mensaje ya procesado se guarda en PostgreSQL (`ProcessedMessage`, por cuenta y dirección). En un reescaneo solo se descargan los mensajes nuevos; `cached` dice cuántos vinieron de la caché. Los fallos transitorios de Gmail no se guardan, así que esos mensajes se reintentan en el siguiente escaneo. Al desconectar la cuenta, su caché se borra.
+  * **Duplicados:** la misma factura en varios correos (reenvíos, o suelta y dentro de un ZIP) se devuelve una sola vez, por `claveAcceso` o por `supplierRuc` + `numeroFactura`; si hay lectura XML y PDF, gana la del XML. `resumen.duplicados` cuenta las descartadas.
+  * **`resumen`:** facturas leídas del XML frente al PDF, cuántas tienen `needsReview` y las `fallidas` agrupadas por tipo (`pdfSinTexto`, `pdfSinCampos`, `pdfDemasiadoGrande`, `pdfIlegible`, `xmlInvalido`, `zipInvalido`, `gmail`, `otro`).
+  * **`claveAcceso`:** ya no se rellena con el `messageId` cuando el documento no trae clave. Para identificar el origen de una factura usa `messageId` + `attachmentId`.
+  * **Conexión con Gmail:** los mensajes se procesan en paralelo (`SCAN_CONCURRENCY`, por defecto 8) y las llamadas reintentan con backoff ante `429`/`5xx` y cortes de red. Si Google revocó la autorización (`invalid_grant`), responde **`409`** pidiendo volver a conectar la cuenta.
+  * **Límites de PDF/ZIP:** un PDF de más de `MAX_PDF_BYTES` (15 MB) o que tarde más de `PDF_PARSE_TIMEOUT_MS` (10 s) va a `fallidas`; de un PDF de más de `MAX_PDF_PAGES` (6) páginas solo se leen las 2 primeras y las 2 últimas. Un ZIP con más de `MAX_ZIP_ENTRIES` (50) archivos o más de `MAX_ZIP_UNCOMPRESSED_BYTES` (30 MB) descomprimidos va a `fallidas`.
 
 ---
 
@@ -256,7 +269,12 @@ Busca en los correos **enviados** (carpeta Enviados) desde la cuenta de Gmail co
     ],
     "count": 1,
     "fallidas": [],
-    "truncated": false
+    "truncated": false,
+    "cached": 0, // mensajes respondidos desde la caché (sin volver a descargarlos de Gmail)
+    "resumen": {
+      "mensajes": 1, "xml": 1, "pdf": 0, "needsReview": 0,
+      "duplicados": 0, "cached": 0, "fallidas": 0, "fallidasPorTipo": {}
+    }
   }
   ```
 
@@ -382,6 +400,8 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `PORT`: `3005` (o el puerto en el que prefieras que escuche el contenedor).
      * `SERVICE_API_KEY`: Clave maestra (admin). Úsala para crear las API keys por cliente (`POST /admin/api-keys`).
      * `CORS_ORIGINS`, `TRUST_PROXY`, `RATE_LIMIT_GLOBAL`, `RATE_LIMIT_SCAN`: (Opcionales) ver "Seguridad y Autenticación". En Dokploy `TRUST_PROXY=1` (valor por defecto).
+     * `SCAN_CONCURRENCY`, `MAX_PDF_BYTES`, `MAX_PDF_PAGES`, `PDF_PARSE_TIMEOUT_MS`, `MAX_ZIP_ENTRIES`, `MAX_ZIP_UNCOMPRESSED_BYTES`: (Opcionales) concurrencia y límites del escaneo, ver `POST /scan`.
+     * `AUDIT_RETENTION_DAYS`: (Opcional, por defecto `90`) días que se conserva el `AuditLog`; las filas más antiguas se borran al arrancar y cada 24 h.
      * `GOOGLE_CLIENT_ID`: Tu ID de cliente OAuth de Google.
      * `GOOGLE_CLIENT_SECRET`: Tu secreto de cliente OAuth de Google.
      * `GOOGLE_REDIRECT_URI`: URL pública y exacta de `/auth/google/callback` (ej. `https://tu-dominio.com/auth/google/callback`), registrada también en Google Cloud Console.

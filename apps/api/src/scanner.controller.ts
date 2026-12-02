@@ -1,13 +1,23 @@
 import { Request, Response } from 'express';
 import { ScannerService, ScanRequest, ScanSentRequest } from './scanner.service.js';
 import { AccountsService, AccountNotFoundError } from './accounts.service.js';
+import { InvoiceCacheService } from './invoice-cache.service.js';
+import { GmailReauthRequiredError } from './gmail.util.js';
+
+/** 409 when Google revoked or expired the account's refresh token: it must be connected again. */
+function sendReauthRequired(res: Response, error: GmailReauthRequiredError): void {
+  res.status(409).json({
+    userMessage: 'La autorización de Gmail expiró o fue revocada. Vuelva a conectar la cuenta mediante /auth/google/login.',
+    technicalError: error.message,
+  });
+}
 
 export class ScannerController {
   private scannerService: ScannerService;
   private accountsService: AccountsService;
 
   constructor() {
-    this.scannerService = new ScannerService();
+    this.scannerService = new ScannerService(new InvoiceCacheService());
     this.accountsService = new AccountsService();
   }
 
@@ -60,17 +70,20 @@ export class ScannerController {
         supplierEmails,
         sinceDate,
         q,
+        accountEmail,
       };
 
       console.log(`Starting scan${q ? ` with query "${q}"` : ` for ${supplierEmails?.length || 0} suppliers`}...`);
-      const { facturas, fallidas, truncated } = await this.scannerService.scan(scanRequest);
-      console.log(`Scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`);
+      const { facturas, fallidas, truncated, cached, resumen } = await this.scannerService.scan(scanRequest);
+      console.log(`Scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
 
       res.status(200).json({
         facturas,
         count: facturas.length,
         fallidas,
         truncated,
+        cached,
+        resumen,
       });
     } catch (error: any) {
       if (error instanceof AccountNotFoundError) {
@@ -78,6 +91,10 @@ export class ScannerController {
           userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
           technicalError: error.message,
         });
+        return;
+      }
+      if (error instanceof GmailReauthRequiredError) {
+        sendReauthRequired(res, error);
         return;
       }
       console.error('Scan execution error:', error);
@@ -141,14 +158,16 @@ export class ScannerController {
       };
 
       console.log(`Starting sent scan${q ? ` with query "${q}"` : ` for ${clientEmails?.length || 0} clients`}...`);
-      const { facturas, fallidas, truncated } = await this.scannerService.scanSent(scanSentRequest);
-      console.log(`Sent scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`);
+      const { facturas, fallidas, truncated, cached, resumen } = await this.scannerService.scanSent(scanSentRequest);
+      console.log(`Sent scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
 
       res.status(200).json({
         facturas,
         count: facturas.length,
         fallidas,
         truncated,
+        cached,
+        resumen,
       });
     } catch (error: any) {
       if (error instanceof AccountNotFoundError) {
@@ -156,6 +175,10 @@ export class ScannerController {
           userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
           technicalError: error.message,
         });
+        return;
+      }
+      if (error instanceof GmailReauthRequiredError) {
+        sendReauthRequired(res, error);
         return;
       }
       console.error('Scan sent execution error:', error);
@@ -208,6 +231,10 @@ export class ScannerController {
           userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
           technicalError: error.message,
         });
+        return;
+      }
+      if (error instanceof GmailReauthRequiredError) {
+        sendReauthRequired(res, error);
         return;
       }
       console.error('Download PDF execution error:', error);

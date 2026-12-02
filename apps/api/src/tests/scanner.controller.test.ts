@@ -1,6 +1,7 @@
 import request from 'supertest';
 import app from '../index.js';
 import { AccountNotFoundError } from '../accounts.service.js';
+import { GmailReauthRequiredError } from '../gmail.util.js';
 
 const mockScan = jest.fn();
 const mockScanSent = jest.fn();
@@ -206,7 +207,21 @@ describe('ScannerController Integration Tests', () => {
         supplierEmails: ['supplier@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
         q: undefined,
+        accountEmail: 'compras@empresa.com',
       });
+    });
+
+    test('should return 409 when Google revoked the account authorization (invalid_grant)', async () => {
+      mockScan.mockRejectedValue(new GmailReauthRequiredError(new Error('invalid_grant')));
+
+      const response = await request(app)
+        .post('/scan')
+        .set('x-api-key', 'test-api-key')
+        .send({ accountEmail: 'compras@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
+
+      expect(response.status).toBe(409);
+      expect(response.body.userMessage).toContain('Vuelva a conectar la cuenta');
+      expect(response.body.technicalError).toContain('invalid_grant');
     });
 
     test('should return 500 Internal Server Error if ScannerService throws an error', async () => {

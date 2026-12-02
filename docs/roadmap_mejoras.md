@@ -22,7 +22,7 @@ Este documento detalla el plan de mejoras estructurado en 3 fases de acuerdo a s
 | ID | Mejora | Detalle Técnico | Estado |
 | :--- | :--- | :--- | :---: |
 | **5** | **Validación Cruzada de Totales (PDF)** | Validar que `subtotal + iva` coincida (±1 %) con el `total` leído del PDF; si no coincide o falta el total, el resultado lleva `needsReview: true`. Implementado en el lector local `pdf-invoice.parser.ts` (Gemini se retiró). | **Listo (Completado)** |
-| **6** | **Retry con Backoff Exponencial** | Implementar lógica de reintento ante fallos temporales (como errores `429 Too Many Requests` o `500 Internal Server Error` de Gmail) para recuperar llamadas fallidas automáticamente. | *Pendiente* |
+| **6** | **Retry con Backoff Exponencial** | Implementar lógica de reintento ante fallos temporales (como errores `429 Too Many Requests` o `500 Internal Server Error` de Gmail) para recuperar llamadas fallidas automáticamente. Hecho en `gmail.util.ts` (`withRetry`: 4 intentos, backoff con jitter, respeta `Retry-After`; `invalid_grant` → `409`). | **Listo (Completado)** |
 | **7** | **Correlation ID por Scan** | Propagar un identificador único de petición (`correlationId`) desde CarMora / Manager hacia este servicio para unificar y rastrear los logs a través de todo el flujo distribuido. | *Pendiente* |
 | **8** | **Test de Paginación Multi-Página** | Agregar pruebas unitarias robustas que verifiquen el funcionamiento del bucle de paginación recursiva para evitar regresiones silenciosas en futuras actualizaciones de código. | **Listo (Completado)** |
 | **9** | **Modelo de Gemini Configurable** | Obsoleto: los PDF ahora se leen localmente sin IA (`pdf-invoice.parser.ts`). | *Descartado* |
@@ -35,8 +35,13 @@ Este documento detalla el plan de mejoras estructurado en 3 fases de acuerdo a s
 | ID | Mejora | Detalle Técnico | Estado |
 | :--- | :--- | :--- | :---: |
 | **10** | **Filtro de Extensión en Query de Gmail** | Modificar la búsqueda en Gmail para usar `has:attachment {filename:pdf filename:xml filename:zip}`. Esto evita traer y evaluar mensajes con adjuntos no soportados (firmas, logos). | **Listo (Completado)** |
-| **11** | **Métrica XML vs PDF** | Registrar el porcentaje de facturas resueltas por XML (exacto) vs. por lectura de texto del PDF (campo `origen`), y cuántas quedan con `needsReview`, para medir la calidad del lector local. | *Pendiente* |
-| **12** | **Concurrencia Controlada (Tope por Buzón)** | Si bien el flujo secuencial actual previene el error 429 de concurrencia de Gmail (límite no documentado de 50 peticiones simultáneas), a mayor volumen se puede paralelizar usando límites de concurrencia fija (~30-40). | *Pendiente* |
+| **11** | **Métrica XML vs PDF** | Registrar el porcentaje de facturas resueltas por XML (exacto) vs. por lectura de texto del PDF (campo `origen`), y cuántas quedan con `needsReview`, para medir la calidad del lector local. Hecho: campo `resumen` en la respuesta y en el log de cada escaneo. | **Listo (Completado)** |
+| **12** | **Concurrencia Controlada (Tope por Buzón)** | Los mensajes se procesan en paralelo con `mapWithConcurrency` (`SCAN_CONCURRENCY`, por defecto 8, muy por debajo de la cuota de 250 unidades/s por usuario) y `withRetry` absorbe los 429. | **Listo (Completado)** |
+
+| **13** | **Caché de mensajes procesados** | Tabla `ProcessedMessage` (por cuenta, dirección y mensaje, con `PARSER_VERSION`): un reescaneo solo descarga los mensajes nuevos. Los fallos transitorios no se guardan; se borra en cascada con la cuenta. | **Listo (Completado)** |
+| **14** | **Límites de PDF y ZIP** | pdf.js corre en el hilo principal: tope de tamaño (15 MB), de tiempo (10 s) y de páginas (solo las 2 primeras y las 2 últimas a partir de 7). ZIP: máximo 50 archivos y 30 MB descomprimidos. | **Listo (Completado)** |
+| **15** | **Calidad de datos** | Ya no se inventa `claveAcceso` con el `messageId`; las facturas repetidas se deduplican (XML gana a PDF); `fechaEmision` del XML se normaliza a `YYYY-MM-DD`. | **Listo (Completado)** |
+| **16** | **Retención del AuditLog** | `audit-retention.ts` borra las filas de más de `AUDIT_RETENTION_DAYS` (90) al arrancar y cada 24 h. | **Listo (Completado)** |
 
 ---
 

@@ -14,6 +14,8 @@ model GmailAccount {
   scope                String?
   createdAt            DateTime  @default(now())
   updatedAt            DateTime  @updatedAt
+
+  processedMessages ProcessedMessage[]
 }
 
 model ApiKey {
@@ -40,4 +42,23 @@ model AuditLog {
 
   @@index([createdAt])
   @@index([apiKeyId, createdAt])
+}
+
+/// One already scanned Gmail message and what it produced, so a rescan does not download
+/// and parse it again. Gmail messages are immutable, so the id is a safe cache key; results
+/// from another parser version are ignored. Deleted with the account.
+model ProcessedMessage {
+  accountEmail  String
+  messageId     String
+  /// 'received' (POST /scan) or 'sent' (POST /scan-sent)
+  direction     String
+  parserVersion Int
+  /// ParsedInvoiceData[] of this message
+  facturas      Json
+  /// Deterministic failures only (no text, missing fields, invalid XML); transient Gmail errors are never cached
+  fallidas      Json
+  processedAt   DateTime     @default(now())
+  account       GmailAccount @relation(fields: [accountEmail], references: [email], onDelete: Cascade)
+
+  @@id([accountEmail, direction, messageId])
 }

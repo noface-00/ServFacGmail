@@ -4,8 +4,11 @@ import {
   hasMinimumInvoiceFields,
   isValidClaveAcceso,
   parseAmount,
+  MAX_PDF_BYTES,
+  pagesToRead,
   parseInvoiceText,
   PdfNoTextError,
+  PdfTooLargeError,
 } from '../pdf-invoice.parser.js';
 
 /** Builds a minimal one-page PDF with one text line per entry (Helvetica, WinAnsi). */
@@ -21,6 +24,36 @@ function makePdf(lines: string[]): Buffer {
     `<< /Length ${content.length} >>\nstream\n${content}\nendstream`,
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
   ];
+  let out = '%PDF-1.4\n';
+  const offsets: number[] = [];
+  objs.forEach((o, i) => {
+    offsets.push(out.length);
+    out += `${i + 1} 0 obj\n${o}\nendobj\n`;
+  });
+  const xref = out.length;
+  out +=
+    `xref\n0 ${objs.length + 1}\n0000000000 65535 f \n` +
+    offsets.map(o => String(o).padStart(10, '0') + ' 00000 n \n').join('') +
+    `trailer\n<< /Size ${objs.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return Buffer.from(out, 'latin1');
+}
+
+/** Builds a PDF with one page per entry, each page holding a single text line. */
+function makeMultiPagePdf(pageLines: string[]): Buffer {
+  const esc = (s: string) => s.replace(/[\\()]/g, m => '\\' + m);
+  const n = pageLines.length;
+  // 1 catalog, 2 pages, 3 font, then per page: page object + content stream
+  const pageObj = (i: number) => 4 + i * 2;
+  const objs: string[] = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    `<< /Type /Pages /Kids [${pageLines.map((_, i) => `${pageObj(i)} 0 R`).join(' ')}] /Count ${n} >>`,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>',
+  ];
+  pageLines.forEach((line, i) => {
+    const content = `BT /F1 11 Tf 50 780 Td (${esc(line)}) Tj ET`;
+    objs.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 842] /Contents ${pageObj(i) + 1} 0 R /Resources << /Font << /F1 3 0 R >> >> >>`);
+    objs.push(`<< /Length ${content.length} >>\nstream\n${content}\nendstream`);
+  });
   let out = '%PDF-1.4\n';
   const offsets: number[] = [];
   objs.forEach((o, i) => {
@@ -273,6 +306,39 @@ describe('pdf-invoice.parser', () => {
 
     it('rejects data that is not a PDF', async () => {
       await expect(extractPdfText(Buffer.from('not a pdf'))).rejects.toThrow();
+    });
+
+    it('rejects a PDF over MAX_PDF_BYTES without parsing it', async () => {
+      await expect(extractPdfText(Buffer.alloc(MAX_PDF_BYTES + 1))).rejects.toBeInstanceOf(PdfTooLargeError);
+    });
+
+    it('reads only the first two and last two pages of a long PDF', async () => {
+      const pages = Array.from({ length: 8 }, (_, i) => `Page number ${i + 1} of the invoice document`);
+      const text = await extractPdfText(makeMultiPagePdf(pages));
+      for (const p of [1, 2, 7, 8]) expect(text).toContain(`Page number ${p} of`);
+      for (const p of [3, 4, 5, 6]) expect(text).not.toContain(`Page number ${p} of`);
+    });
+
+    it('reads every page of a short PDF', async () => {
+      const pages = Array.from({ length: 3 }, (_, i) => `Page number ${i + 1} of the invoice document`);
+      const text = await extractPdfText(makeMultiPagePdf(pages));
+      for (const p of [1, 2, 3]) expect(text).toContain(`Page number ${p} of`);
+    });
+  });
+
+  describe('pagesToRead', () => {
+    it('reads every page up to the limit', () => {
+      expect(pagesToRead(1, 6)).toBeUndefined();
+      expect(pagesToRead(6, 6)).toBeUndefined();
+    });
+
+    it('reads the first two and last two pages above the limit', () => {
+      expect(pagesToRead(7, 6)).toEqual([1, 2, 6, 7]);
+      expect(pagesToRead(200, 6)).toEqual([1, 2, 199, 200]);
+    });
+
+    it('never repeats pages when the limit is tiny', () => {
+      expect(pagesToRead(3, 1)).toEqual([1, 2, 3]);
     });
   });
 });

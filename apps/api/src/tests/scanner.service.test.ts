@@ -4,10 +4,16 @@ import {
   ScanSentRequest,
   PDF_NO_TEXT_ERROR,
   PDF_MISSING_FIELDS_ERROR,
+  InvoiceCache,
+  MAX_ZIP_ENTRIES,
+  dedupeInvoices,
+  normalizeDate,
+  readZipInvoiceFiles,
 } from '../scanner.service.js';
 import { extractPdfText, PdfNoTextError } from '../pdf-invoice.parser.js';
 import { google } from 'googleapis';
 import AdmZip from 'adm-zip';
+import { GmailReauthRequiredError } from '../gmail.util.js';
 
 // Mock googleapis
 jest.mock('googleapis');
@@ -139,7 +145,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '76123456-7',
         supplierName: 'Distribuidora SpA',
         total: 119000,
@@ -194,7 +199,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '20123456789',
         supplierName: 'UBL Supplier S.A.C.',
         total: 2500.5,
@@ -230,7 +234,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: 'ABC123456T1',
         supplierName: 'CFDI Emisor SA de CV',
         total: 1500,
@@ -277,7 +280,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '1791234567001',
         supplierName: 'Ecuadorian Supplier CIA. LTDA.',
         total: 450,
@@ -331,7 +333,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '1791234567001',
         supplierName: 'Ecuadorian Supplier CIA. LTDA.',
         total: 450,
@@ -367,7 +368,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '12345',
         supplierName: 'Generic Company',
         total: 999,
@@ -411,7 +411,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
         supplierRuc: '76123456-7',
         supplierName: 'Distribuidora SpA',
         total: 1000,
@@ -440,7 +439,6 @@ describe('ScannerService', () => {
           origen: 'pdf',
           messageId: 'msg-123',
           attachmentId: 'att-555',
-          claveAcceso: 'msg-123',
           supplierRuc: '12-3456789',
           supplierName: 'ACME Widgets LLC',
           numeroFactura: 'INV-2026-0042',
@@ -575,7 +573,6 @@ describe('ScannerService', () => {
         origen: 'xml',
         messageId: 'msg-prioritize',
         attachmentId: 'att-xml',
-        claveAcceso: 'msg-prioritize',
         supplierRuc: '1791234567001',
         supplierName: 'Ecuadorian Supplier CIA. LTDA.',
         total: 450,
@@ -639,7 +636,7 @@ describe('ScannerService', () => {
       };
 
       const result = await scannerService.scan(request);
-      expect(result).toEqual({ facturas: [], fallidas: [], truncated: false });
+      expect(result).toMatchObject({ facturas: [], fallidas: [], truncated: false, cached: 0 });
       expect(mockList).not.toHaveBeenCalled();
     });
   });
@@ -1169,7 +1166,7 @@ describe('ScannerService', () => {
         };
 
         const result = await scannerService.scanSent(request);
-        expect(result).toEqual({ facturas: [], fallidas: [], truncated: false });
+        expect(result).toMatchObject({ facturas: [], fallidas: [], truncated: false, cached: 0 });
         expect(mockList).not.toHaveBeenCalled();
       });
 
@@ -1417,6 +1414,162 @@ describe('ScannerService', () => {
           total: 108.25,
         });
       });
+    });
+  });
+
+  describe('Processed-message cache', () => {
+    const DTE_WITH_FOLIO = `
+      <DTE>
+        <Documento>
+          <Encabezado>
+            <IdDoc><TipoDTE>33</TipoDTE><Folio>4521</Folio><FchEmis>2026-06-20</FchEmis></IdDoc>
+            <Emisor><RUTEmisor>76123456-7</RUTEmisor><RznSoc>Distribuidora SpA</RznSoc></Emisor>
+            <Totales><MntTotal>119000</MntTotal></Totales>
+          </Encabezado>
+        </Documento>
+      </DTE>`;
+
+    function makeCache(cached: Record<string, any> = {}): jest.Mocked<InvoiceCache> {
+      return {
+        getMany: jest.fn().mockResolvedValue(new Map(Object.entries(cached))),
+        saveMany: jest.fn().mockResolvedValue(undefined),
+      };
+    }
+
+    test('answers cached messages without calling Gmail for them', async () => {
+      const cachedInvoice = { messageId: 'msg-123', origen: 'xml', supplierRuc: '1790012345001', total: 10 };
+      const cache = makeCache({ 'msg-123': { facturas: [cachedInvoice], fallidas: [] } });
+      const service = new ScannerService(cache);
+      mockList.mockResolvedValue({ data: { messages: [{ id: 'msg-123' }] } });
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(cache.getMany).toHaveBeenCalledWith('compras@empresa.com', 'received', ['msg-123']);
+      expect(mockGet).not.toHaveBeenCalled();
+      expect(mockAttachmentsGet).not.toHaveBeenCalled();
+      expect(result.facturas).toEqual([cachedInvoice]);
+      expect(result.cached).toBe(1);
+      expect(result.resumen).toMatchObject({ mensajes: 1, cached: 1, xml: 1 });
+      expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('saves newly processed messages, including deterministic failures', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(result.facturas).toHaveLength(1);
+      expect(result.cached).toBe(0);
+      expect(cache.saveMany).toHaveBeenCalledWith('compras@empresa.com', 'received', [
+        { messageId: 'msg-123', result: { facturas: result.facturas, fallidas: [] } },
+      ]);
+    });
+
+    test('does not cache a message whose attachment download failed (transient)', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+      mockAttachmentsGet.mockRejectedValue(new Error('Backend Error'));
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(result.fallidas).toEqual([{ messageId: 'msg-123', filename: 'dte.xml', error: 'Backend Error' }]);
+      expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('does not use the cache when the request has no accountEmail', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+
+      await service.scan(defaultScanRequest);
+
+      expect(cache.getMany).not.toHaveBeenCalled();
+      expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('propagates a revoked authorization instead of reporting it per message', async () => {
+      mockList.mockRejectedValue(Object.assign(new Error('invalid_grant'), {
+        response: { status: 400, data: { error: 'invalid_grant' } },
+      }));
+
+      await expect(scannerService.scan(defaultScanRequest)).rejects.toBeInstanceOf(GmailReauthRequiredError);
+    });
+
+    test('still scans when the cache read fails', async () => {
+      const cache = makeCache();
+      cache.getMany.mockRejectedValue(new Error('db down'));
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(result.facturas).toHaveLength(1);
+    });
+
+    test('drops the same invoice received in two messages and reports it in resumen', async () => {
+      mockList.mockResolvedValue({ data: { messages: [{ id: 'msg-a' }, { id: 'msg-b' }] } });
+      mockGet.mockImplementation(({ id }: any) => Promise.resolve({
+        data: {
+          id,
+          payload: {
+            headers: [{ name: 'From', value: 'Supplier <supplier@example.com>' }],
+            parts: [{ filename: 'dte.xml', mimeType: 'text/xml', body: { attachmentId: `att-${id}` } }],
+          },
+        },
+      }));
+      mockAttachmentsGet.mockResolvedValue({ data: { data: Buffer.from(DTE_WITH_FOLIO).toString('base64') } });
+
+      const { facturas, resumen } = await scannerService.scan(defaultScanRequest);
+
+      expect(facturas).toHaveLength(1);
+      expect(facturas[0]).toMatchObject({ messageId: 'msg-a', claveAcceso: 'DTE-76123456-7-33-4521', fechaEmision: '2026-06-20' });
+      expect(resumen).toMatchObject({ mensajes: 2, xml: 1, pdf: 0, duplicados: 1, fallidas: 0 });
+    });
+  });
+
+  describe('Data quality helpers', () => {
+    test('dedupeInvoices prefers the XML reading over the PDF one', () => {
+      const pdf = { origen: 'pdf' as const, supplierRuc: '1790012345001', numeroFactura: '001-001-000000123', total: 10 };
+      const xml = { origen: 'xml' as const, supplierRuc: '1790012345001', numeroFactura: '001-001-000000123', total: 10.5 };
+
+      const { unique, duplicados } = dedupeInvoices([pdf, xml]);
+
+      expect(unique).toEqual([xml]);
+      expect(duplicados).toBe(1);
+    });
+
+    test('dedupeInvoices keeps invoices without an identity', () => {
+      const a = { origen: 'pdf' as const, supplierName: 'ACME', total: 5 };
+      expect(dedupeInvoices([a, { ...a }]).unique).toHaveLength(2);
+    });
+
+    test('normalizeDate turns XML dates into YYYY-MM-DD', () => {
+      expect(normalizeDate('2026-06-20T10:15:00')).toBe('2026-06-20');
+      expect(normalizeDate('20/06/2026')).toBe('2026-06-20');
+      expect(normalizeDate('5-6-2026')).toBe('2026-06-05');
+      expect(normalizeDate('June 20')).toBe('June 20');
+    });
+
+    test('readZipInvoiceFiles refuses a ZIP with too many files', () => {
+      const zip = new AdmZip();
+      for (let i = 0; i <= MAX_ZIP_ENTRIES; i++) zip.addFile(`f${i}.txt`, Buffer.from('x'));
+
+      expect(() => readZipInvoiceFiles(zip.toBuffer())).toThrow(/over the limit/);
+    });
+
+    test('readZipInvoiceFiles splits XML and PDF entries', () => {
+      const zip = new AdmZip();
+      zip.addFile('a/factura.xml', Buffer.from('<x/>'));
+      zip.addFile('a/factura.pdf', Buffer.from('%PDF'));
+      zip.addFile('leeme.txt', Buffer.from('hi'));
+
+      const { xmls, pdfs } = readZipInvoiceFiles(zip.toBuffer());
+
+      expect(xmls.map((f) => f.entryName)).toEqual(['a/factura.xml']);
+      expect(pdfs.map((f) => f.entryName)).toEqual(['a/factura.pdf']);
     });
   });
 });
