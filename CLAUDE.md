@@ -17,13 +17,13 @@ pnpm test         # jest (all tests)
 
 Run a single test file or test case:
 ```bash
-pnpm exec jest src/tests/scanner.service.test.ts
-pnpm exec jest -t "should parse Chile (DTE) XML structure correctly"
+pnpm test src/tests/scanner.service.test.ts
+pnpm test -t "should parse Chile (DTE) XML structure correctly"
 ```
 
 Local manual testing utilities (bypass the HTTP layer, read credentials from `.env`):
 ```bash
-node scratch/test_gemini.js <path/to/invoice.pdf>   # test Gemini PDF extraction in isolation
+node scratch/test_pdf.js <path/to/invoice.pdf> [--text]   # test local PDF extraction in isolation (needs `pnpm run build`)
 node scratch/test_real_scanner.js                    # test the full scan() flow against a connected Gmail account (needs TEST_ACCOUNT_EMAIL)
 ```
 
@@ -51,7 +51,7 @@ pnpm exec prisma generate                     # regenerate the Prisma Client aft
 - `src/oauth-state.ts` — signs/verifies the OAuth `state` param (HMAC-SHA256, 10-minute TTL, no persistence — reuses `TOKEN_ENCRYPTION_KEY` as the HMAC secret). This is what protects `/auth/google/callback` instead of `x-api-key`, since that endpoint is hit by the end user's browser, not an authenticated caller.
 - `src/prisma.ts` — the `PrismaClient` singleton, instantiated with the `@prisma/adapter-pg` driver adapter (Prisma 7 requires an explicit adapter; it no longer reads `DATABASE_URL` from the schema automatically — see "Prisma 7 specifics" below).
 
-Every request needs `accountEmail`; the Gemini API key can still come from the request body or fall back to `GEMINI_API_KEY`. `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI` are env-only now — no per-request override.
+Every request needs `accountEmail`. `GOOGLE_CLIENT_ID`/`GOOGLE_CLIENT_SECRET`/`GOOGLE_REDIRECT_URI` are env-only now — no per-request override.
 
 ### OAuth client typing
 
@@ -67,17 +67,19 @@ This project is on Prisma 7, which changed several defaults from Prisma 5/6:
 
 ### Attachment parsing priority
 
-For a given message, XML is preferred over PDF when both are present (XML parsing is free/local; PDF requires a paid Gemini call). The flow per message:
+For a given message, XML is preferred over PDF when both are present (XML is exact; PDF data is read from its text with rules, which is less reliable). The flow per message:
 1. If a ZIP attachment exists, decompress in memory (`adm-zip`) and look for XML/PDF inside.
 2. If an XML is found (loose or inside the ZIP), parse it with `parseXMLInvoice` — a format-detecting parser (via `findDeepValue`/`getText` helpers) covering Chile DTE, Peru/Colombia UBL, Mexico CFDI, and Ecuador SRI (including CDATA-wrapped envelopes), with a generic fallback.
-3. Only if no usable XML was found, and a `geminiApiKey` was supplied, fall back to `parsePDFInvoice`, which sends the PDF to Gemini (`gemini-3.5-flash` via `@google/genai`, see `.agents/skills/gemini-interactions-api/SKILL.md` for current model/SDK usage) with a strict `responseSchema` for structured extraction.
-4. `cleanParsedData` normalizes/sanitizes the final result before it's added to `facturas`.
+3. Only if no usable XML was found, each PDF (loose or inside the ZIP) is read locally by `src/pdf-invoice.parser.ts` — no AI, no network: `extractPdfText` (pdf.js via `pdf-parse` v2, CJS build) gets the text layer and throws `PdfNoTextError` for scanned images; `parseInvoiceText` detects an Ecuador SRI RIDE (fields cross-checked against the 49-digit clave de acceso, módulo 11) or falls back to a generic extractor for US/EU/Chinese commercial invoices (labelled amounts, `1,234.56`/`1.234,56`, dates, tax IDs, currency). Results carry `origen: 'pdf'` and `needsReview: true` when the total is missing or ≠ subtotal + iva (>1%). A PDF goes to `facturas` only if `hasMinimumInvoiceFields` (total + RUC/name/number); otherwise `fallidas` gets `PDF_NO_TEXT_ERROR`, `PDF_MISSING_FIELDS_ERROR` or `Failed to read PDF: …`.
+4. XML results go through `cleanParsedData` and carry `origen: 'xml'`.
 
 ### Testing approach
 
 Controller tests that import the real `app` must also mock `../api-keys.service.js` (`ApiKeysService.verifyKey`) and `../prisma.js` (`auditLog.create`), because the auth and audit middleware touch the DB. `security.test.ts` covers scope/admin/validation/audit/headers; `rate-limit.test.ts` sets `RATE_LIMIT_SCAN` *before* `require`-ing the app since limits are read at load.
 
-Tests mock `googleapis` (`google.gmail`, `google.auth.OAuth2`) and `@google/genai` — no live network calls or real credentials are used in the suite. `src/tests/accounts.service.test.ts` additionally mocks `../prisma.js` with a plain object of `jest.fn()`s for `gmailAccount.findUnique/findMany/upsert/update/delete` (no real DB in tests). Controller-level tests (`scanner.controller.test.ts`, `accounts.controller.test.ts`) import the real `app` from `src/index.ts` and mock the service layer (`../scanner.service.js`, `../accounts.service.js`) with `jest.requireActual` spread in for the error classes (`AccountNotFoundError`, `InvalidOAuthStateError`), so `instanceof` checks in the controllers still work against mocked rejections.
+Tests mock `googleapis` (`google.gmail`, `google.auth.OAuth2`) — no live network calls or real credentials are used in the suite. `src/tests/accounts.service.test.ts` additionally mocks `../prisma.js` with a plain object of `jest.fn()`s for `gmailAccount.findUnique/findMany/upsert/update/delete` (no real DB in tests). Controller-level tests (`scanner.controller.test.ts`, `accounts.controller.test.ts`) import the real `app` from `src/index.ts` and mock the service layer (`../scanner.service.js`, `../accounts.service.js`) with `jest.requireActual` spread in for the error classes (`AccountNotFoundError`, `InvalidOAuthStateError`), so `instanceof` checks in the controllers still work against mocked rejections.
+
+`pnpm test` runs Jest with `node --experimental-vm-modules` because pdf.js loads its worker with a dynamic `import()`; run single files through it (`pnpm test src/tests/pdf-invoice.parser.test.ts`) rather than `pnpm exec jest`. `pdf-invoice.parser.test.ts` builds tiny real PDFs in memory to test `extractPdfText` and uses plain-text fixtures for the field rules. `scanner.service.test.ts` mocks only `extractPdfText` (its tests use fake timers) and lets `parseInvoiceText` run for real.
 
 `src/tests/scanner.service.test.ts` is organized by concern: per-country XML parsing, ZIP/XML-vs-PDF prioritization, Gmail query construction, pagination/truncation, error collection into `fallidas`, and `downloadInvoicePDF` (including the ZIP-extraction and XML→PDF attachment-swap edge cases). `jest.config.js` maps `.js`-suffixed imports back to `.ts` for `ts-jest`, since `tsconfig.json` targets `NodeNext` module resolution (imports use `.js` extensions in source even though the files are `.ts`).
 
@@ -85,8 +87,8 @@ Tests mock `googleapis` (`google.gmail`, `google.auth.OAuth2`) and `@google/gena
 
 Alternative to Dokploy: `docker-compose.yml` + `Caddyfile` run the app behind Caddy (automatic HTTPS, `{$DOMAIN}` from `.env`). The app has no published ports there; `TRUST_PROXY=1` is set in the compose file since Caddy is the single proxy in front. Database is external (`DATABASE_URL`).
 
-Deployed via a multi-stage `Dockerfile` (builder compiles TypeScript, runner installs only production deps) to Dokploy. Both stages copy `prisma.config.ts` and `prisma/` and run `pnpm install --frozen-lockfile` *before* anything else, because `postinstall: prisma generate` needs the schema present. The container's `CMD` runs `pnpm exec prisma migrate deploy` before `pnpm start`, since `DATABASE_URL` is a Dokploy runtime env var, not available at build time. See the "Despliegue en Dokploy" section of `README.md` for the full list of required environment variables (`SERVICE_API_KEY` (master key), `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `GEMINI_API_KEY`, `SUPPLIER_EMAILS`).
+Deployed via a multi-stage `Dockerfile` (builder compiles TypeScript, runner installs only production deps) to Dokploy. Both stages copy `prisma.config.ts` and `prisma/` and run `pnpm install --frozen-lockfile` *before* anything else, because `postinstall: prisma generate` needs the schema present. The container's `CMD` runs `pnpm exec prisma migrate deploy` before `pnpm start`, since `DATABASE_URL` is a Dokploy runtime env var, not available at build time. See the "Despliegue en Dokploy" section of `README.md` for the full list of required environment variables (`SERVICE_API_KEY` (master key), `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`, `SUPPLIER_EMAILS`).
 
 ## Roadmap / known gaps
 
-`docs/roadmap_mejoras.md` tracks a 3-phase improvement plan with completion status. Notable *pending* items as of the last update: cross-validation of Gemini-extracted totals against item sums (`needsReview` flag), retry/backoff on Gmail/Gemini transient errors, a `correlationId` for cross-service log tracing, making the Gemini model configurable via env var, and bounded concurrency for attachment processing.
+`docs/roadmap_mejoras.md` tracks a 3-phase improvement plan with completion status. Notable *pending* items as of the last update: retry/backoff on Gmail transient errors, a `correlationId` for cross-service log tracing, and bounded concurrency for attachment processing. The cross-validation item (`needsReview`) is done for PDFs; the Gemini-specific items are obsolete since PDF reading is local.

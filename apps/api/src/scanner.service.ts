@@ -2,6 +2,7 @@ import { google, Auth } from 'googleapis';
 import * as fs from 'fs';
 import AdmZip from 'adm-zip';
 import * as xml2js from 'xml2js';
+import { extractPdfText, hasMinimumInvoiceFields, parseInvoiceText, PdfNoTextError } from './pdf-invoice.parser.js';
 
 export interface ScanRequest {
   authClient: Auth.OAuth2Client;
@@ -41,11 +42,16 @@ export interface ParsedInvoiceData {
   filename?: string;
   senderEmail?: string;
   recipientEmail?: string;
+  /** Where the data came from: the structured XML or the PDF's text (rule-based, less reliable). */
+  origen?: 'xml' | 'pdf';
+  /** Set on PDF results when the total is missing or does not match subtotal + iva. */
+  needsReview?: boolean;
 }
 
-/** Reported in `fallidas` for PDF attachments whose message has no parseable XML invoice. */
-export const PDF_WITHOUT_XML_ERROR =
-  'PDF without XML: automatic PDF extraction is not supported, review this invoice manually';
+/** Reported in `fallidas` for scanned PDFs (no text layer) when the message has no XML invoice. */
+export const PDF_NO_TEXT_ERROR = 'PDF has no text layer (scanned image), review this invoice manually';
+/** Reported in `fallidas` when a PDF's text has no total or no issuer/number to identify the invoice. */
+export const PDF_MISSING_FIELDS_ERROR = 'PDF text is missing the total or the RUC/name/invoice number, review this invoice manually';
 
 export interface FailedInvoice {
   messageId: string;
@@ -386,6 +392,7 @@ export class ScannerService {
       }
 
       const response: ParsedInvoiceData = {
+        origen: 'xml',
         claveAcceso: claveAcceso || undefined,
         supplierRuc: ruc || undefined,
         supplierName: name || undefined,
@@ -669,25 +676,45 @@ export class ScannerService {
           }
         }
 
-        // 3. PDFs are only reported when no XML parsed successfully for this message:
-        //    there is no automatic PDF extraction, so they go to `fallidas` for manual review.
+        // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
+        //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
         if (!hasSuccessfulXml) {
+          const meta = { senderEmail };
           for (const extZip of extractedZips) {
             for (const pdfFile of extZip.pdfs) {
-              fallidas.push({
+              await this.readPdfInvoice(pdfFile.buffer, {
                 messageId: msgRef.id!,
-                filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                error: PDF_WITHOUT_XML_ERROR,
-              });
+                attachmentId: extZip.attachmentId,
+                filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
+                reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
+                ...meta,
+              }, messageInvoices, fallidas);
             }
           }
 
           for (const att of pdfAttachments) {
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: PDF_WITHOUT_XML_ERROR,
-            });
+            try {
+              const attachment = await gmail.users.messages.attachments.get({
+                userId: 'me',
+                messageId: msgRef.id!,
+                id: att.attachmentId,
+              });
+              const dataBase64Url = attachment.data.data;
+              if (!dataBase64Url) {
+                fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: 'Attachment data is empty' });
+                continue;
+              }
+              await this.readPdfInvoice(Buffer.from(dataBase64Url, 'base64'), {
+                messageId: msgRef.id!,
+                attachmentId: att.attachmentId,
+                filename: att.filename,
+                reportedFilename: att.filename,
+                ...meta,
+              }, messageInvoices, fallidas);
+            } catch (err: any) {
+              console.error(`Failed to download PDF attachment ${att.filename}:`, err);
+              fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: err.message || String(err) });
+            }
           }
         }
 
@@ -970,25 +997,45 @@ export class ScannerService {
           }
         }
 
-        // 3. PDFs are only reported when no XML parsed successfully for this message:
-        //    there is no automatic PDF extraction, so they go to `fallidas` for manual review.
+        // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
+        //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
         if (!hasSuccessfulXml) {
+          const meta = { senderEmail, recipientEmail };
           for (const extZip of extractedZips) {
             for (const pdfFile of extZip.pdfs) {
-              fallidas.push({
+              await this.readPdfInvoice(pdfFile.buffer, {
                 messageId: msgRef.id!,
-                filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                error: PDF_WITHOUT_XML_ERROR,
-              });
+                attachmentId: extZip.attachmentId,
+                filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
+                reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
+                ...meta,
+              }, messageInvoices, fallidas);
             }
           }
 
           for (const att of pdfAttachments) {
-            fallidas.push({
-              messageId: msgRef.id!,
-              filename: att.filename,
-              error: PDF_WITHOUT_XML_ERROR,
-            });
+            try {
+              const attachment = await gmail.users.messages.attachments.get({
+                userId: 'me',
+                messageId: msgRef.id!,
+                id: att.attachmentId,
+              });
+              const dataBase64Url = attachment.data.data;
+              if (!dataBase64Url) {
+                fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: 'Attachment data is empty' });
+                continue;
+              }
+              await this.readPdfInvoice(Buffer.from(dataBase64Url, 'base64'), {
+                messageId: msgRef.id!,
+                attachmentId: att.attachmentId,
+                filename: att.filename,
+                reportedFilename: att.filename,
+                ...meta,
+              }, messageInvoices, fallidas);
+            } catch (err: any) {
+              console.error(`Failed to download PDF attachment ${att.filename}:`, err);
+              fallidas.push({ messageId: msgRef.id!, filename: att.filename, error: err.message || String(err) });
+            }
           }
         }
 
@@ -1003,6 +1050,53 @@ export class ScannerService {
     }
 
     return { facturas: results, fallidas, truncated };
+  }
+
+  /**
+   * Reads one PDF invoice from its text layer and adds it to `out`, or reports it in `fallidas`
+   * when it is a scanned image or lacks the fields needed to identify the invoice.
+   */
+  private async readPdfInvoice(
+    buffer: Buffer,
+    info: {
+      messageId: string;
+      attachmentId: string;
+      filename: string;
+      reportedFilename: string;
+      senderEmail?: string;
+      recipientEmail?: string;
+    },
+    out: ParsedInvoiceData[],
+    fallidas: FailedInvoice[],
+  ): Promise<void> {
+    try {
+      const parsed = parseInvoiceText(await extractPdfText(buffer));
+      if (!hasMinimumInvoiceFields(parsed)) {
+        fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_MISSING_FIELDS_ERROR });
+        return;
+      }
+      const invoice: ParsedInvoiceData = {
+        ...parsed,
+        claveAcceso: parsed.claveAcceso || info.messageId,
+        messageId: info.messageId,
+        attachmentId: info.attachmentId,
+        filename: info.filename,
+        senderEmail: info.senderEmail,
+      };
+      if (info.recipientEmail) invoice.recipientEmail = info.recipientEmail;
+      out.push(invoice);
+    } catch (err: any) {
+      if (err instanceof PdfNoTextError) {
+        fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_NO_TEXT_ERROR });
+      } else {
+        console.error(`Failed to read PDF ${info.reportedFilename}:`, err);
+        fallidas.push({
+          messageId: info.messageId,
+          filename: info.reportedFilename,
+          error: `Failed to read PDF: ${err?.message || String(err)}`,
+        });
+      }
+    }
   }
 
   /**

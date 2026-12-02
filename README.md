@@ -13,9 +13,11 @@ Este es un microservicio diseñado para buscar correos de proveedores en Gmail, 
     *   **Perú / Colombia (UBL)**: Extracción del proveedor (`cac:Party`), RUC (`PartyIdentification`), Razón Social (`RegistrationName`), Total Neto (`PayableAmount`) e ítems de compra (`cac:InvoiceLine`).
     *   **México (CFDI)**: Configurado para extraer atributos (`ignoreAttrs: false`) de `<cfdi:Emisor>` (Rfc/Nombre), Total e ítems (`cfdi:Concepto`).
     *   **Ecuador (SRI)**: Detección del nodo raíz `<factura>` y extracción de RUC/Razón Social desde `<infoTributaria>`, total desde `<importeTotal>` y productos desde `<detalles>`.
-*   **Extractor PDF Inteligente (Google Gemini 1.5 Flash)**:
-    *   Si se proporciona una API Key de Gemini, el microservicio envía los PDFs de forma segura usando un esquema estructurado estricto (`responseSchema`).
-    *   Extrae con precisión milimétrica la información de los ítems, totales e identificadores tributarios, incluso si el PDF es solo una imagen escaneada.
+*   **Lector de PDFs local (sin IA)**: si un correo no trae un XML válido, se lee el texto del PDF (pdf.js vía `pdf-parse`) y se extraen los campos con reglas. No hay llamadas externas ni costo por factura.
+    *   **Ecuador (RIDE del SRI)**: RUC, número y fecha se toman de la clave de acceso (validada con módulo 11); también razón social, subtotal, IVA, total e ítems.
+    *   **Proveedores de EE. UU., Europa y China**: número de factura, fecha, identificación fiscal (EIN, VAT/USt-IdNr, USCC), proveedor, subtotal, impuesto, total y moneda; entiende montos `1,234.56` y `1.234,56`.
+    *   Cada resultado lleva `origen: "pdf"` (o `"xml"`) y `needsReview: true` si falta el total o no cuadra con subtotal + impuesto.
+    *   Limitación: los PDF escaneados (solo imagen) no tienen texto y van a `fallidas` para revisión manual.
 *   **Gestión de Cuentas Gmail vía OAuth**: El propio servicio implementa el flujo completo de autorización de Google (`/auth/google/login` y `/auth/google/callback`), persiste los tokens de cada cuenta conectada en PostgreSQL (cifrados con AES-256-GCM) y los renueva automáticamente cuando expiran, sin intervención del llamador.
 *   **Multi-Cuenta**: Soporta múltiples cuentas de Gmail conectadas simultáneamente, identificadas por su email (`accountEmail`) al momento de escanear o descargar adjuntos.
 
@@ -52,7 +54,6 @@ PORT=3005
 GOOGLE_CLIENT_ID=tu-google-client-id
 GOOGLE_CLIENT_SECRET=tu-google-client-secret
 GOOGLE_REDIRECT_URI=http://localhost:3005/auth/google/callback
-GEMINI_API_KEY=tu-gemini-api-key
 SERVICE_API_KEY=tu-clave-de-servicio
 
 # Postgres donde se persisten las cuentas de Gmail conectadas
@@ -85,17 +86,17 @@ Al iniciar en producción (ver `Dockerfile`), las migraciones pendientes se apli
 
 ---
 
-## Utilidad de Pruebas Locales (PDF/Gemini)
+## Utilidad de Pruebas Locales (PDF)
 
-Para probar la extracción de datos de PDFs usando Gemini sin tener que levantar el servidor Express ni conectar tu cuenta de Gmail, puedes ejecutar el script de utilidades local:
+Para probar la lectura de un PDF sin levantar el servidor Express ni conectar Gmail (desde `apps/api`, después de `pnpm run build`):
 ```bash
-node scratch/test_gemini.js <ruta/al/archivo/factura.pdf>
+node scratch/test_pdf.js <ruta/al/archivo/factura.pdf> [--text]
 ```
-*Nota: Este script leerá la API Key directamente de tu archivo `.env`.*
+*`--text` imprime también el texto extraído del PDF, útil para ajustar las reglas del parser.*
 
 ---
 
-## Pruebas con la API Real (Gmail + Gemini)
+## Pruebas con la API Real (Gmail)
 
 Para realizar pruebas completas de escaneo de bandeja de entrada de Gmail y parseo (XML/PDF) utilizando las APIs reales y credenciales cargadas desde tu archivo `.env`, puedes seguir estos pasos:
 
@@ -105,8 +106,6 @@ Para realizar pruebas completas de escaneo de bandeja de entrada de Gmail y pars
    # Email de la cuenta de Gmail ya conectada mediante /auth/google/login
    TEST_ACCOUNT_EMAIL=compras@empresa.com
 
-   # API Key de Google Gemini
-   GEMINI_API_KEY=tu-gemini-api-key
 
    # Configuración de búsqueda de pruebas
    SUPPLIER_EMAILS=proveedor1@mail.com,proveedor2@mail.com
@@ -183,7 +182,6 @@ Busca correos de proveedores y clientes autorizados en Gmail (tanto recibidos co
   ```json
   {
     "accountEmail": "compras@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "geminiApiKey": "gemini-api-key... (Opcional si está en .env)",
     "supplierEmails": ["proveedor1@mail.com", "proveedor2@mail.com"], // Opcional (direcciones de correo a escanear en los campos 'from' o 'to'; por defecto toma de SUPPLIER_EMAILS en .env)
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
@@ -232,7 +230,6 @@ Busca en los correos **enviados** (carpeta Enviados) desde la cuenta de Gmail co
   ```json
   {
     "accountEmail": "ventas@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "geminiApiKey": "gemini-api-key... (Opcional si está en .env)",
     "clientEmails": ["cliente1@mail.com", "cliente2@mail.com"], // Opcional (direcciones de correo destinatarias a filtrar con 'to:'; por defecto toma de CLIENT_EMAILS en .env)
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
@@ -390,7 +387,6 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `GOOGLE_REDIRECT_URI`: URL pública y exacta de `/auth/google/callback` (ej. `https://tu-dominio.com/auth/google/callback`), registrada también en Google Cloud Console.
      * `DATABASE_URL`: Cadena de conexión a la instancia de PostgreSQL donde se persisten las cuentas conectadas.
      * `TOKEN_ENCRYPTION_KEY`: Clave de 32 bytes en hex (`openssl rand -hex 32`) para cifrar los tokens en la base de datos.
-     * `GEMINI_API_KEY`: Tu API Key de Google Gemini (para extracción inteligente de PDFs).
      * `SUPPLIER_EMAILS`: (Opcional) Emails de proveedores autorizados por defecto (usado por `/scan`).
      * `CLIENT_EMAILS`: (Opcional) Emails de clientes autorizados por defecto (usado por `/scan-sent`).
 
