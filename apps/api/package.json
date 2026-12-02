@@ -8,11 +8,10 @@
     "build": "tsc",
     "start": "node dist/index.js",
     "dev": "nodemon --watch src --ext ts,json --exec ts-node src/index.ts",
-    "test": "jest",
+    "test": "node --experimental-vm-modules ./node_modules/jest/bin/jest.js",
     "postinstall": "prisma generate"
   },
   "dependencies": {
-    "@google/genai": "^2.10.0",
     "@prisma/adapter-pg": "^7.9.1",
     "@prisma/client": "^7.9.1",
     "adm-zip": "^0.5.14",
@@ -22,6 +21,7 @@
     "express-rate-limit": "^8.7.0",
     "googleapis": "^140.0.0",
     "helmet": "^8.3.0",
+    "pdf-parse": "^2.4.5",
     "pg": "^8.23.0",
     "prisma": "^7.9.1",
     "xml2js": "^0.6.2",

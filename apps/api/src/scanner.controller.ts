@@ -14,7 +14,6 @@ export class ScannerController {
   public scan = async (req: Request, res: Response): Promise<void> => {
     try {
       let { accountEmail, supplierEmails, sinceDate, q } = req.body;
-      const geminiApiKey = req.body.geminiApiKey || process.env.GEMINI_API_KEY;
 
       // Basic validation
       if (!accountEmail) {
@@ -60,7 +59,6 @@ export class ScannerController {
         authClient,
         supplierEmails,
         sinceDate,
-        geminiApiKey,
         q,
       };
 
@@ -93,7 +91,6 @@ export class ScannerController {
   public scanSent = async (req: Request, res: Response): Promise<void> => {
     try {
       let { accountEmail, clientEmails, sinceDate, q } = req.body;
-      const geminiApiKey = req.body.geminiApiKey || process.env.GEMINI_API_KEY;
 
       // Basic validation
       if (!accountEmail) {
@@ -139,7 +136,6 @@ export class ScannerController {
         authClient,
         clientEmails,
         sinceDate,
-        geminiApiKey,
         q,
         accountEmail,
       };

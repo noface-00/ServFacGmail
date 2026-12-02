@@ -1,5 +1,0 @@
-/* source('.') limita la detección de clases a src/: sin ella Tailwind también lee los HTML de
-   referencia de design/stitch/ y mete sus clases en el bundle. */
-@import 'tailwindcss' source('.');
-@import './assets/css/tokens.css';
-@import './assets/css/base.css';

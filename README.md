@@ -2,29 +2,6 @@
 
 Este es un microservicio diseñado para buscar correos de proveedores en Gmail, descargar sus archivos adjuntos (PDF/XML/ZIP), procesar los contenidos y extraer la información estructurada de las facturas (RUC/RUT del emisor, nombre del proveedor, total e ítems). El servicio gestiona internamente el ciclo de vida completo de las cuentas de Gmail conectadas (autorización OAuth, almacenamiento cifrado y renovación de tokens en PostgreSQL), por lo que los llamadores solo necesitan identificar la cuenta a usar por su email.
 
-> **Monorepo:** la API vive en [`apps/api`](./apps/api) y el panel web en [`apps/web`](./apps/web) (ver [Panel web](#panel-web-appsweb)).
-
----
-
-## Panel web (`apps/web`)
-
-Panel en React 19 + Vite + Tailwind CSS v4 que consume esta API:
-
-- acceso con clave de API, con detección del rol administrador o cliente;
-- cuentas de Gmail: conexión por OAuth y desconexión;
-- escaneo de facturas recibidas y emitidas, con resumen, tabla, exportación CSV y fallidas;
-- detalle de factura con vista previa y descarga del PDF;
-- administración de claves de API.
-
-```bash
-pnpm dev:web                         # http://localhost:5173 (necesita la API en VITE_API_URL)
-pnpm --filter @servfac/web test      # Vitest + Testing Library + MSW (sin red)
-pnpm --filter @servfac/web lint
-pnpm --filter @servfac/web build     # apps/web/dist
-```
-
-En desarrollo, `apps/web/.env` define `VITE_API_URL=http://localhost:3005` y la API necesita `CORS_ORIGINS=http://localhost:5173`. En producción el panel llama a la API por `/api` en su propio dominio (ver [Despliegue con Caddy](#despliegue-con-caddy-https)), así que no hace falta CORS. Detalles: [`apps/web/README.md`](./apps/web/README.md), sistema de diseño en [`apps/web/DESIGN.md`](./apps/web/DESIGN.md) y plan en [`apps/web/PLAN.md`](./apps/web/PLAN.md).
-
 ---
 
 ## Características Principales
@@ -36,9 +13,11 @@ En desarrollo, `apps/web/.env` define `VITE_API_URL=http://localhost:3005` y la 
     *   **Perú / Colombia (UBL)**: Extracción del proveedor (`cac:Party`), RUC (`PartyIdentification`), Razón Social (`RegistrationName`), Total Neto (`PayableAmount`) e ítems de compra (`cac:InvoiceLine`).
     *   **México (CFDI)**: Configurado para extraer atributos (`ignoreAttrs: false`) de `<cfdi:Emisor>` (Rfc/Nombre), Total e ítems (`cfdi:Concepto`).
     *   **Ecuador (SRI)**: Detección del nodo raíz `<factura>` y extracción de RUC/Razón Social desde `<infoTributaria>`, total desde `<importeTotal>` y productos desde `<detalles>`.
-*   **Extractor PDF Inteligente (Google Gemini 1.5 Flash)**:
-    *   Si se proporciona una API Key de Gemini, el microservicio envía los PDFs de forma segura usando un esquema estructurado estricto (`responseSchema`).
-    *   Extrae con precisión milimétrica la información de los ítems, totales e identificadores tributarios, incluso si el PDF es solo una imagen escaneada.
+*   **Lector de PDFs local (sin IA)**: si un correo no trae un XML válido, se lee el texto del PDF (pdf.js vía `pdf-parse`) y se extraen los campos con reglas. No hay llamadas externas ni costo por factura.
+    *   **Ecuador (RIDE del SRI)**: RUC, número y fecha se toman de la clave de acceso (validada con módulo 11); también razón social, subtotal, IVA, total e ítems.
+    *   **Proveedores de EE. UU., Europa y China**: número de factura, fecha, identificación fiscal (EIN, VAT/USt-IdNr, USCC), proveedor, subtotal, impuesto, total y moneda; entiende montos `1,234.56` y `1.234,56`.
+    *   Cada resultado lleva `origen: "pdf"` (o `"xml"`) y `needsReview: true` si falta el total o no cuadra con subtotal + impuesto.
+    *   Limitación: los PDF escaneados (solo imagen) no tienen texto y van a `fallidas` para revisión manual.
 *   **Gestión de Cuentas Gmail vía OAuth**: El propio servicio implementa el flujo completo de autorización de Google (`/auth/google/login` y `/auth/google/callback`), persiste los tokens de cada cuenta conectada en PostgreSQL (cifrados con AES-256-GCM) y los renueva automáticamente cuando expiran, sin intervención del llamador.
 *   **Multi-Cuenta**: Soporta múltiples cuentas de Gmail conectadas simultáneamente, identificadas por su email (`accountEmail`) al momento de escanear o descargar adjuntos.
 
@@ -75,7 +54,6 @@ PORT=3005
 GOOGLE_CLIENT_ID=tu-google-client-id
 GOOGLE_CLIENT_SECRET=tu-google-client-secret
 GOOGLE_REDIRECT_URI=http://localhost:3005/auth/google/callback
-GEMINI_API_KEY=tu-gemini-api-key
 SERVICE_API_KEY=tu-clave-de-servicio
 
 # Postgres donde se persisten las cuentas de Gmail conectadas
@@ -108,17 +86,17 @@ Al iniciar en producción (ver `Dockerfile`), las migraciones pendientes se apli
 
 ---
 
-## Utilidad de Pruebas Locales (PDF/Gemini)
+## Utilidad de Pruebas Locales (PDF)
 
-Para probar la extracción de datos de PDFs usando Gemini sin tener que levantar el servidor Express ni conectar tu cuenta de Gmail, puedes ejecutar el script de utilidades local:
+Para probar la lectura de un PDF sin levantar el servidor Express ni conectar Gmail (desde `apps/api`, después de `pnpm run build`):
 ```bash
-node scratch/test_gemini.js <ruta/al/archivo/factura.pdf>
+node scratch/test_pdf.js <ruta/al/archivo/factura.pdf> [--text]
 ```
-*Nota: Este script leerá la API Key directamente de tu archivo `.env`.*
+*`--text` imprime también el texto extraído del PDF, útil para ajustar las reglas del parser.*
 
 ---
 
-## Pruebas con la API Real (Gmail + Gemini)
+## Pruebas con la API Real (Gmail)
 
 Para realizar pruebas completas de escaneo de bandeja de entrada de Gmail y parseo (XML/PDF) utilizando las APIs reales y credenciales cargadas desde tu archivo `.env`, puedes seguir estos pasos:
 
@@ -128,8 +106,6 @@ Para realizar pruebas completas de escaneo de bandeja de entrada de Gmail y pars
    # Email de la cuenta de Gmail ya conectada mediante /auth/google/login
    TEST_ACCOUNT_EMAIL=compras@empresa.com
 
-   # API Key de Google Gemini
-   GEMINI_API_KEY=tu-gemini-api-key
 
    # Configuración de búsqueda de pruebas
    SUPPLIER_EMAILS=proveedor1@mail.com,proveedor2@mail.com
@@ -206,7 +182,6 @@ Busca correos de proveedores y clientes autorizados en Gmail (tanto recibidos co
   ```json
   {
     "accountEmail": "compras@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "geminiApiKey": "gemini-api-key... (Opcional si está en .env)",
     "supplierEmails": ["proveedor1@mail.com", "proveedor2@mail.com"], // Opcional (direcciones de correo a escanear en los campos 'from' o 'to'; por defecto toma de SUPPLIER_EMAILS en .env)
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
@@ -255,7 +230,6 @@ Busca en los correos **enviados** (carpeta Enviados) desde la cuenta de Gmail co
   ```json
   {
     "accountEmail": "ventas@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "geminiApiKey": "gemini-api-key... (Opcional si está en .env)",
     "clientEmails": ["cliente1@mail.com", "cliente2@mail.com"], // Opcional (direcciones de correo destinatarias a filtrar con 'to:'; por defecto toma de CLIENT_EMAILS en .env)
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
@@ -375,25 +349,16 @@ Desconecta una cuenta de Gmail (elimina sus tokens de la base de datos). Requier
 
 ## Despliegue con Caddy (HTTPS)
 
-Alternativa a Dokploy: `docker-compose.yml` levanta la API junto con [Caddy](https://caddyserver.com), que actúa como reverse proxy, obtiene certificados TLS automáticamente y sirve el panel web. La app no publica puertos: solo es accesible a través de Caddy.
+Alternativa a Dokploy: `docker-compose.yml` levanta el servicio junto con [Caddy](https://caddyserver.com), que actúa como reverse proxy y obtiene certificados TLS automáticamente. La app no publica puertos: solo es accesible a través de Caddy.
 
-Caddy atiende dos dominios:
-
-| Variable | Ejemplo | Sirve |
-|---|---|---|
-| `DOMAIN` | `api.tu-dominio.com` | La API (como hasta ahora), incluido `/auth/google/callback` |
-| `WEB_DOMAIN` | `panel.tu-dominio.com` | El panel web (`apps/web`) y la API bajo `/api/*` en el mismo dominio |
-
-La imagen de Caddy se construye con `apps/web/Dockerfile` (compila el panel con `VITE_API_URL=/api`). Como el panel y la API comparten origen, no hace falta `CORS_ORIGINS` para el panel, y el navegador puede leer `Retry-After` y `Content-Disposition`. El sitio del panel añade cabeceras de seguridad y una CSP estricta (ver `Caddyfile`).
-
-1. Copia `.env.example` a `.env` y completa las variables (incluyendo `DOMAIN`, `WEB_DOMAIN` y `DATABASE_URL` de una base de datos accesible desde el servidor).
-2. Apunta el DNS de ambos dominios al servidor y abre los puertos `80` y `443` (TCP) y `443` (UDP, HTTP/3).
+1. Copia `.env.example` a `.env` y completa las variables (incluyendo `DOMAIN`, p. ej. `facturas.tu-dominio.com`, y `DATABASE_URL` de una base de datos accesible desde el servidor).
+2. Apunta el DNS del dominio al servidor y abre los puertos `80` y `443` (TCP) y `443` (UDP, HTTP/3).
 3. Ajusta `GOOGLE_REDIRECT_URI` a `https://<DOMAIN>/auth/google/callback` y regístrala en Google Cloud Console.
 4. Inicia:
    ```bash
    docker compose up -d --build
    ```
-5. Comprueba `https://<DOMAIN>/health`, `https://<WEB_DOMAIN>/api/health` y que `https://<WEB_DOMAIN>` muestre la pantalla de Acceso.
+5. Comprueba `https://<DOMAIN>/health`.
 
 `TRUST_PROXY=1` ya está fijado en el compose (un único proxy delante). Si añades otro proxy o CDN delante de Caddy, súbelo en consecuencia; si no, el rate limiting vería la IP del proxy en lugar de la del cliente. Los certificados se guardan en el volumen `caddy_data`: no lo borres o se volverán a solicitar.
 
@@ -422,7 +387,6 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `GOOGLE_REDIRECT_URI`: URL pública y exacta de `/auth/google/callback` (ej. `https://tu-dominio.com/auth/google/callback`), registrada también en Google Cloud Console.
      * `DATABASE_URL`: Cadena de conexión a la instancia de PostgreSQL donde se persisten las cuentas conectadas.
      * `TOKEN_ENCRYPTION_KEY`: Clave de 32 bytes en hex (`openssl rand -hex 32`) para cifrar los tokens en la base de datos.
-     * `GEMINI_API_KEY`: Tu API Key de Google Gemini (para extracción inteligente de PDFs).
      * `SUPPLIER_EMAILS`: (Opcional) Emails de proveedores autorizados por defecto (usado por `/scan`).
      * `CLIENT_EMAILS`: (Opcional) Emails de clientes autorizados por defecto (usado por `/scan-sent`).
 

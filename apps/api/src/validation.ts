@@ -30,7 +30,6 @@ const scanBase = {
   accountEmail: optionalEmail,
   sinceDate: isoDate.optional(),
   q: z.string().max(MAX_QUERY_LENGTH).optional(),
-  geminiApiKey: z.string().max(256).optional(),
 };
 
 export const scanSchema = z.object({

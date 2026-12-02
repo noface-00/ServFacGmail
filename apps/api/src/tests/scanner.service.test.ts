@@ -1,22 +1,38 @@
-import { ScannerService, ScanRequest, ScanSentRequest } from '../scanner.service.js';
+import {
+  ScannerService,
+  ScanRequest,
+  ScanSentRequest,
+  PDF_NO_TEXT_ERROR,
+  PDF_MISSING_FIELDS_ERROR,
+} from '../scanner.service.js';
+import { extractPdfText, PdfNoTextError } from '../pdf-invoice.parser.js';
 import { google } from 'googleapis';
-import { GoogleGenAI } from '@google/genai';
 import AdmZip from 'adm-zip';
 
 // Mock googleapis
 jest.mock('googleapis');
 
-// Mock @google/genai
-jest.mock('@google/genai');
+// Only the pdf.js text extraction is mocked (it is covered in pdf-invoice.parser.test.ts);
+// parseInvoiceText runs for real on the text each test provides.
+jest.mock('../pdf-invoice.parser.js', () => ({
+  ...jest.requireActual('../pdf-invoice.parser.js'),
+  extractPdfText: jest.fn(),
+}));
+const mockExtractPdfText = extractPdfText as jest.MockedFunction<typeof extractPdfText>;
 
-const mockedGoogleGenAI = GoogleGenAI as jest.MockedClass<typeof GoogleGenAI>;
+const PDF_INVOICE_TEXT = `ACME Widgets LLC
+EIN: 12-3456789
+Invoice No: INV-2026-0042
+Invoice Date: 2026-06-20
+Subtotal $100.00
+Sales Tax $8.25
+Total Due $108.25`;
 
 describe('ScannerService', () => {
   let scannerService: ScannerService;
   let mockList: jest.Mock;
   let mockGet: jest.Mock;
   let mockAttachmentsGet: jest.Mock;
-  let mockInteractionsCreate: jest.Mock;
 
   const defaultScanRequest: ScanRequest = {
     authClient: {} as any,
@@ -28,6 +44,8 @@ describe('ScannerService', () => {
     jest.useFakeTimers();
     jest.setSystemTime(new Date('2026-06-26T12:00:00.000Z'));
     jest.clearAllMocks();
+    mockExtractPdfText.mockReset();
+    mockExtractPdfText.mockRejectedValue(new Error('extractPdfText was not expected to be called'));
     scannerService = new ScannerService();
 
     // Setup Gmail API mocks
@@ -48,15 +66,6 @@ describe('ScannerService', () => {
     };
 
     (google.gmail as jest.Mock).mockReturnValue(mockGmailInstance);
-
-    // Setup Gemini API mocks
-    mockInteractionsCreate = jest.fn();
-
-    mockedGoogleGenAI.mockImplementation(() => ({
-      interactions: {
-        create: mockInteractionsCreate,
-      },
-    } as any));
   });
 
   afterEach(() => {
@@ -127,6 +136,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -181,6 +191,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -216,6 +227,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -262,6 +274,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -315,6 +328,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -350,6 +364,7 @@ describe('ScannerService', () => {
 
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -388,29 +403,12 @@ describe('ScannerService', () => {
 
       setupGmailAttachmentMock('invoices.zip', 'application/zip', zipBuffer);
 
-      // We mock Gemini, but it should NOT be called because the XML parses successfully
-      mockInteractionsCreate.mockResolvedValue({
-        status: 'completed',
-        output_text: JSON.stringify({
-          supplierRuc: '76123456-7',
-          supplierName: 'Gemini Zipped Vendor',
-          total: 20000,
-          items: [
-            { nombre: 'Zipped PDF Item', cantidad: 1, precioUnitario: 20000, total: 20000 }
-          ]
-        }),
-      });
+      const { facturas: result, fallidas } = await scannerService.scan(defaultScanRequest);
 
-      const requestWithGemini = {
-        ...defaultScanRequest,
-        geminiApiKey: 'mock-gemini-key',
-      };
-
-      const { facturas: result } = await scannerService.scan(requestWithGemini);
-
-      // XML is prioritized, so it should only find 1 parsed invoice and NOT run Gemini
+      // XML is prioritized, so the PDF in the same ZIP is neither parsed nor reported
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         claveAcceso: 'msg-123',
@@ -422,68 +420,91 @@ describe('ScannerService', () => {
         senderEmail: 'supplier@example.com',
         items: undefined,
       });
-
-      expect(mockInteractionsCreate).not.toHaveBeenCalled();
+      expect(fallidas).toEqual([]);
     });
   });
 
-  describe('Gemini PDF Parsing', () => {
-    test('should call Gemini API to parse PDF when geminiApiKey is provided', async () => {
-      setupGmailAttachmentMock('invoice.pdf', 'application/pdf', Buffer.from('%PDF-1.4 dummy pdf', 'utf-8'));
+  describe('PDF-only messages', () => {
+    test('should read a direct PDF without XML from its text', async () => {
+      const pdfBuffer = Buffer.from('%PDF-1.4 invoice', 'utf-8');
+      setupGmailAttachmentMock('invoice.pdf', 'application/pdf', pdfBuffer);
+      mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT);
 
-      mockInteractionsCreate.mockResolvedValue({
-        status: 'completed',
-        output_text: JSON.stringify({
-          supplierRuc: '77665544-3',
-          supplierName: 'PDF Vendor LLC',
-          total: 10500.5,
-          items: [
-            { nombre: 'Consulting', cantidad: 1, precioUnitario: 10500.5, total: 10500.5 }
-          ]
-        }),
-      });
+      const { facturas, fallidas } = await scannerService.scan(defaultScanRequest);
 
-      const requestWithGemini = {
-        ...defaultScanRequest,
-        geminiApiKey: 'valid-gemini-key',
-      };
-
-      const { facturas: result } = await scannerService.scan(requestWithGemini);
-
-      expect(result).toHaveLength(1);
-      expect(result[0]).toEqual({
-        messageId: 'msg-123',
-        attachmentId: 'att-555',
-        claveAcceso: 'msg-123',
-        supplierRuc: '77665544-3',
-        supplierName: 'PDF Vendor LLC',
-        total: 10500.5,
-        filename: 'invoice.pdf',
-        senderEmail: 'supplier@example.com',
-        items: [
-          { nombre: 'Consulting', cantidad: 1, precioUnitario: 10500.5, total: 10500.5 }
-        ]
-      });
-
-      expect(mockedGoogleGenAI).toHaveBeenCalledWith({
-        apiKey: 'valid-gemini-key',
-        apiVersion: 'v1',
-      });
-      expect(mockInteractionsCreate).toHaveBeenCalledWith(
-        expect.objectContaining({
-          model: 'gemini-3.5-flash',
-        })
-      );
-      expect(mockInteractionsCreate).toHaveBeenCalledTimes(1);
+      expect(fallidas).toEqual([]);
+      expect(mockAttachmentsGet).toHaveBeenCalledWith({ userId: 'me', messageId: 'msg-123', id: 'att-555' });
+      expect(mockExtractPdfText.mock.calls[0][0].equals(pdfBuffer)).toBe(true);
+      expect(facturas).toEqual([
+        {
+          origen: 'pdf',
+          messageId: 'msg-123',
+          attachmentId: 'att-555',
+          claveAcceso: 'msg-123',
+          supplierRuc: '12-3456789',
+          supplierName: 'ACME Widgets LLC',
+          numeroFactura: 'INV-2026-0042',
+          fechaEmision: '2026-06-20',
+          subtotal: 100,
+          iva: 8.25,
+          total: 108.25,
+          moneda: 'USD',
+          filename: 'invoice.pdf',
+          senderEmail: 'supplier@example.com',
+        },
+      ]);
     });
 
-    test('should NOT parse PDF (returns empty list) when geminiApiKey is NOT provided', async () => {
-      setupGmailAttachmentMock('invoice.pdf', 'application/pdf', Buffer.from('%PDF-1.4 dummy pdf', 'utf-8'));
+    test('should read a PDF inside a ZIP without XML', async () => {
+      const zip = new AdmZip();
+      zip.addFile('docs/invoice.pdf', Buffer.from('%PDF-1.4 dummy pdf', 'utf-8'));
+      setupGmailAttachmentMock('invoices.zip', 'application/zip', zip.toBuffer());
+      mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT);
 
-      const { facturas: result } = await scannerService.scan(defaultScanRequest);
+      const { facturas, fallidas } = await scannerService.scan(defaultScanRequest);
 
-      expect(result).toHaveLength(0);
-      expect(mockInteractionsCreate).not.toHaveBeenCalled();
+      expect(fallidas).toEqual([]);
+      expect(facturas).toHaveLength(1);
+      expect(facturas[0]).toMatchObject({
+        origen: 'pdf',
+        attachmentId: 'att-555',
+        filename: 'invoice.pdf',
+        numeroFactura: 'INV-2026-0042',
+        total: 108.25,
+      });
+    });
+
+    test('should flag a PDF whose total does not match subtotal + tax', async () => {
+      setupGmailAttachmentMock('invoice.pdf', 'application/pdf', Buffer.from('%PDF-1.4', 'utf-8'));
+      mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT.replace('$108.25', '$500.00'));
+
+      const { facturas } = await scannerService.scan(defaultScanRequest);
+
+      expect(facturas[0]).toMatchObject({ total: 500, needsReview: true });
+    });
+
+    test('should report a scanned PDF (no text layer) in fallidas', async () => {
+      setupGmailAttachmentMock('scan.pdf', 'application/pdf', Buffer.from('%PDF-1.4', 'utf-8'));
+      mockExtractPdfText.mockRejectedValueOnce(new PdfNoTextError());
+
+      const { facturas, fallidas } = await scannerService.scan(defaultScanRequest);
+
+      expect(facturas).toHaveLength(0);
+      expect(fallidas).toEqual([{ messageId: 'msg-123', filename: 'scan.pdf', error: PDF_NO_TEXT_ERROR }]);
+    });
+
+    test('should report a PDF whose text has no invoice fields in fallidas', async () => {
+      const zip = new AdmZip();
+      zip.addFile('docs/terms.pdf', Buffer.from('%PDF-1.4', 'utf-8'));
+      setupGmailAttachmentMock('invoices.zip', 'application/zip', zip.toBuffer());
+      mockExtractPdfText.mockResolvedValueOnce('Terms and conditions of sale. Thank you for your business.');
+
+      const { facturas, fallidas } = await scannerService.scan(defaultScanRequest);
+
+      expect(facturas).toHaveLength(0);
+      expect(fallidas).toEqual([
+        { messageId: 'msg-123', filename: 'invoices.zip/docs/terms.pdf', error: PDF_MISSING_FIELDS_ERROR },
+      ]);
     });
   });
 
@@ -546,16 +567,12 @@ describe('ScannerService', () => {
         return Promise.reject(new Error('Should not fetch PDF!'));
       });
 
-      const requestWithGemini = {
-        ...defaultScanRequest,
-        geminiApiKey: 'valid-gemini-key',
-      };
-
-      const { facturas: result } = await scannerService.scan(requestWithGemini);
+      const { facturas: result, fallidas } = await scannerService.scan(defaultScanRequest);
 
       // Should only contain 1 parsed invoice (the XML one)
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
+        origen: 'xml',
         messageId: 'msg-prioritize',
         attachmentId: 'att-xml',
         claveAcceso: 'msg-prioritize',
@@ -568,8 +585,9 @@ describe('ScannerService', () => {
         items: undefined,
       });
 
-      // Verify Gemini was NEVER called for the PDF
-      expect(mockInteractionsCreate).not.toHaveBeenCalled();
+      // The PDF is skipped (not reported) because the XML in the same message parsed
+      expect(fallidas).toEqual([]);
+      expect(mockExtractPdfText).not.toHaveBeenCalled();
     });
   });
 
@@ -767,7 +785,7 @@ describe('ScannerService', () => {
         });
       });
 
-      // Mock xml fetch return bad XML, and mock pdf fetch
+      // Mock xml fetch to return bad XML; the PDF download returns bytes pdf.js cannot read
       mockAttachmentsGet.mockImplementation((params) => {
         if (params.messageId === 'msg-fail-xml') {
           return Promise.resolve({
@@ -784,15 +802,9 @@ describe('ScannerService', () => {
         });
       });
 
-      // Mock Gemini error
-      mockInteractionsCreate.mockRejectedValue(new Error('Gemini API quota exceeded'));
+      mockExtractPdfText.mockRejectedValueOnce(new Error('Invalid PDF structure'));
 
-      const requestWithGemini = {
-        ...defaultScanRequest,
-        geminiApiKey: 'mock-gemini-key',
-      };
-
-      const { facturas, fallidas } = await scannerService.scan(requestWithGemini);
+      const { facturas, fallidas } = await scannerService.scan(defaultScanRequest);
 
       expect(facturas).toHaveLength(0);
       expect(fallidas).toHaveLength(3);
@@ -810,11 +822,11 @@ describe('ScannerService', () => {
         error: expect.stringContaining('XML data is missing RUC, name or total'),
       }));
 
-      // Verify PDF parsing failure
+      // Verify an unreadable PDF is reported
       expect(fallidas).toContainEqual(expect.objectContaining({
         messageId: 'msg-fail-pdf',
         filename: 'bad.pdf',
-        error: expect.stringContaining('Direct PDF is missing RUC, name or total in Gemini extraction'),
+        error: 'Failed to read PDF: Invalid PDF structure',
       }));
     });
   });
@@ -1374,6 +1386,36 @@ describe('ScannerService', () => {
 
         expect(facturas).toHaveLength(1);
         expect(facturas[0].recipientEmail).toBe('cliente@test.com');
+      });
+
+      test('should read a sent PDF invoice and set sender and recipient', async () => {
+        mockList.mockResolvedValue({ data: { messages: [{ id: 'msg-sent-pdf' }] } });
+        mockGet.mockResolvedValue({
+          data: {
+            id: 'msg-sent-pdf',
+            payload: {
+              headers: [
+                { name: 'Subject', value: 'Factura Emitida' },
+                { name: 'Date', value: 'Fri, 26 Jun 2026 12:00:00 GMT' },
+                { name: 'To', value: 'Cliente <cliente@test.com>' },
+              ],
+              parts: [{ filename: 'factura.pdf', mimeType: 'application/pdf', body: { attachmentId: 'att-pdf' } }],
+            },
+          },
+        });
+        mockAttachmentsGet.mockResolvedValue({ data: { data: Buffer.from('%PDF-1.4').toString('base64') } });
+        mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT);
+
+        const { facturas, fallidas } = await scannerService.scanSent(defaultScanSentRequest);
+
+        expect(fallidas).toEqual([]);
+        expect(facturas[0]).toMatchObject({
+          origen: 'pdf',
+          attachmentId: 'att-pdf',
+          senderEmail: 'me@myaccount.com',
+          recipientEmail: 'cliente@test.com',
+          total: 108.25,
+        });
       });
     });
   });
