@@ -30,7 +30,7 @@ export const globalLimiter = rateLimit({
   handler: tooManyRequests,
 });
 
-/** Stricter per-key limiter for the expensive Gmail/Gemini endpoints. Runs after authentication. */
+/** Stricter per-key limiter for the expensive Gmail scan endpoints. Runs after authentication. */
 export const scanLimiter = rateLimit({
   windowMs: WINDOW_MS,
   limit: intFromEnv('RATE_LIMIT_SCAN', 30),

@@ -2,13 +2,11 @@ import { google, Auth } from 'googleapis';
 import * as fs from 'fs';
 import AdmZip from 'adm-zip';
 import * as xml2js from 'xml2js';
-import { GoogleGenAI } from '@google/genai';
 
 export interface ScanRequest {
   authClient: Auth.OAuth2Client;
   supplierEmails?: string[];
   sinceDate?: string; // ISO date string
-  geminiApiKey?: string;
   q?: string;
 }
 
@@ -16,7 +14,6 @@ export interface ScanSentRequest {
   authClient: Auth.OAuth2Client;
   clientEmails?: string[];
   sinceDate?: string; // ISO date string
-  geminiApiKey?: string;
   q?: string;
   accountEmail?: string;
 }
@@ -45,6 +42,10 @@ export interface ParsedInvoiceData {
   senderEmail?: string;
   recipientEmail?: string;
 }
+
+/** Reported in `fallidas` for PDF attachments whose message has no parseable XML invoice. */
+export const PDF_WITHOUT_XML_ERROR =
+  'PDF without XML: automatic PDF extraction is not supported, review this invoice manually';
 
 export interface FailedInvoice {
   messageId: string;
@@ -404,79 +405,6 @@ export class ScannerService {
     }
   }
 
-  /**
-   * Parses PDF invoice data using Google Gemini 1.5 Flash structured JSON generation.
-   */
-  private async parsePDFInvoice(pdfBuffer: Buffer, apiKey: string): Promise<ParsedInvoiceData | undefined> {
-    try {
-      const client = new GoogleGenAI({ apiKey, apiVersion: 'v1' });
-      const interaction = await client.interactions.create({
-        model: "gemini-3.5-flash",
-        input: [
-          {
-            type: "user_input",
-            content: [
-              {
-                type: "document",
-                data: pdfBuffer.toString("base64"),
-                mime_type: "application/pdf"
-              },
-              {
-                type: "text",
-                text: "Extract the invoice details. Parse the document carefully and return a JSON matching the requested schema."
-              }
-            ]
-          }
-        ],
-        response_format: {
-          type: "text",
-          mime_type: "application/json",
-          schema: {
-            type: "object",
-            properties: {
-              claveAcceso: { type: "string", description: "Access key, UUID, electronic signature key, or transaction hash of the invoice. Null if not present." },
-              supplierRuc: { type: "string", description: "Tax identification number (RUT, RUC, RFC, or NIT) of the vendor/issuer" },
-              supplierName: { type: "string", description: "Official business name of the vendor" },
-              numeroFactura: { type: "string", description: "The invoice number (often in format like 001-002-000123456 or a sequential folio number)" },
-              fechaEmision: { type: "string", description: "Issue date of the invoice in YYYY-MM-DD format" },
-              subtotal: { type: "number", description: "Subtotal amount before taxes" },
-              iva: { type: "number", description: "Total value-added tax (IVA/IGV) amount" },
-              total: { type: "number", description: "Total payable amount of the invoice" },
-              moneda: { type: "string", description: "Currency code (e.g. USD, CLP, COP, MXN, PEN)" },
-              items: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    nombre: { type: "string", description: "Name or description of the product or service" },
-                    cantidad: { type: "number", description: "Quantity of items" },
-                    precioUnitario: { type: "number", description: "Unit price of the item" },
-                    total: { type: "number", description: "Total amount for this line item (quantity * precioUnitario)" }
-                  },
-                  required: ["nombre", "cantidad", "precioUnitario", "total"]
-                }
-              }
-            },
-            required: ["supplierRuc", "supplierName", "total"]
-          }
-        }
-      });
-
-      if (interaction.status !== 'completed') {
-        console.error('Gemini interaction did not complete successfully. Status:', interaction.status, 'Error:', (interaction as any).error);
-      }
-
-      const text = interaction.output_text;
-      if (!text) return undefined;
-
-      const parsed: ParsedInvoiceData = JSON.parse(text);
-      return this.cleanParsedData(parsed);
-    } catch (error) {
-      console.error('Failed to parse PDF invoice using Gemini:', error);
-      return undefined;
-    }
-  }
-
   // NOTA: el bloque de procesamiento de adjuntos (paginación, XML/ZIP/PDF) está duplicado
   // intencionalmente en scanSent() — replicar ahí cualquier cambio a esta lógica.
   public async scan(req: ScanRequest): Promise<{ facturas: ParsedInvoiceData[]; fallidas: FailedInvoice[]; truncated: boolean }> {
@@ -741,106 +669,25 @@ export class ScannerService {
           }
         }
 
-        // 3. Process PDF files ONLY if no XML parsed successfully for this message
+        // 3. PDFs are only reported when no XML parsed successfully for this message:
+        //    there is no automatic PDF extraction, so they go to `fallidas` for manual review.
         if (!hasSuccessfulXml) {
-          // Process PDFs inside ZIP files first
           for (const extZip of extractedZips) {
             for (const pdfFile of extZip.pdfs) {
-              if (req.geminiApiKey) {
-                try {
-                  const parsedData = await this.parsePDFInvoice(pdfFile.buffer, req.geminiApiKey);
-                  if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                    parsedData.messageId = msgRef.id;
-                    parsedData.attachmentId = extZip.attachmentId;
-                    parsedData.filename = pdfFile.entryName.split('/').pop() || pdfFile.entryName;
-                    parsedData.senderEmail = senderEmail;
-                    if (!parsedData.claveAcceso) {
-                      parsedData.claveAcceso = msgRef.id;
-                    }
-                    messageInvoices.push(parsedData);
-                  } else {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                      error: 'PDF inside ZIP is missing RUC, name or total in Gemini extraction',
-                    });
-                  }
-                } catch (pdfErr: any) {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                    error: `Failed to parse PDF inside ZIP using Gemini: ${pdfErr.message || String(pdfErr)}`,
-                  });
-                }
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                  error: 'Gemini API key is not configured to parse PDF inside ZIP',
-                });
-              }
+              fallidas.push({
+                messageId: msgRef.id!,
+                filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
+                error: PDF_WITHOUT_XML_ERROR,
+              });
             }
           }
 
-          // Process direct PDF attachments
           for (const att of pdfAttachments) {
-            try {
-              const attachment = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: msgRef.id!,
-                id: att.attachmentId,
-              });
-              const dataBase64Url = attachment.data.data;
-              if (dataBase64Url) {
-                const buffer = Buffer.from(dataBase64Url, 'base64');
-                if (req.geminiApiKey) {
-                  try {
-                    const parsedData = await this.parsePDFInvoice(buffer, req.geminiApiKey);
-                    if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                      parsedData.messageId = msgRef.id;
-                      parsedData.attachmentId = att.attachmentId;
-                      parsedData.filename = att.filename;
-                      parsedData.senderEmail = senderEmail;
-                      if (!parsedData.claveAcceso) {
-                        parsedData.claveAcceso = msgRef.id;
-                      }
-                      messageInvoices.push(parsedData);
-                    } else {
-                      fallidas.push({
-                        messageId: msgRef.id!,
-                        filename: att.filename,
-                        error: 'Direct PDF is missing RUC, name or total in Gemini extraction',
-                      });
-                    }
-                  } catch (pdfErr: any) {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: att.filename,
-                      error: `Failed to parse direct PDF using Gemini: ${pdfErr.message || String(pdfErr)}`,
-                    });
-                  }
-                } else {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: att.filename,
-                    error: 'Gemini API key is not configured to parse direct PDF',
-                  });
-                }
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'Direct PDF attachment data is empty',
-                });
-              }
-            } catch (err: any) {
-              console.error(`Failed to process direct PDF attachment ${att.filename}:`, err);
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: err.message || String(err),
-              });
-            }
+            fallidas.push({
+              messageId: msgRef.id!,
+              filename: att.filename,
+              error: PDF_WITHOUT_XML_ERROR,
+            });
           }
         }
 
@@ -1123,108 +970,25 @@ export class ScannerService {
           }
         }
 
-        // 3. Process PDF files ONLY if no XML parsed successfully for this message
+        // 3. PDFs are only reported when no XML parsed successfully for this message:
+        //    there is no automatic PDF extraction, so they go to `fallidas` for manual review.
         if (!hasSuccessfulXml) {
-          // Process PDFs inside ZIP files first
           for (const extZip of extractedZips) {
             for (const pdfFile of extZip.pdfs) {
-              if (req.geminiApiKey) {
-                try {
-                  const parsedData = await this.parsePDFInvoice(pdfFile.buffer, req.geminiApiKey);
-                  if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                    parsedData.messageId = msgRef.id;
-                    parsedData.attachmentId = extZip.attachmentId;
-                    parsedData.filename = pdfFile.entryName.split('/').pop() || pdfFile.entryName;
-                    parsedData.senderEmail = senderEmail;
-                    parsedData.recipientEmail = recipientEmail;
-                    if (!parsedData.claveAcceso) {
-                      parsedData.claveAcceso = msgRef.id;
-                    }
-                    messageInvoices.push(parsedData);
-                  } else {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                      error: 'PDF inside ZIP is missing RUC, name or total in Gemini extraction',
-                    });
-                  }
-                } catch (pdfErr: any) {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                    error: `Failed to parse PDF inside ZIP using Gemini: ${pdfErr.message || String(pdfErr)}`,
-                  });
-                }
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-                  error: 'Gemini API key is not configured to parse PDF inside ZIP',
-                });
-              }
+              fallidas.push({
+                messageId: msgRef.id!,
+                filename: `${extZip.zipFilename}/${pdfFile.entryName}`,
+                error: PDF_WITHOUT_XML_ERROR,
+              });
             }
           }
 
-          // Process direct PDF attachments
           for (const att of pdfAttachments) {
-            try {
-              const attachment = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: msgRef.id!,
-                id: att.attachmentId,
-              });
-              const dataBase64Url = attachment.data.data;
-              if (dataBase64Url) {
-                const buffer = Buffer.from(dataBase64Url, 'base64');
-                if (req.geminiApiKey) {
-                  try {
-                    const parsedData = await this.parsePDFInvoice(buffer, req.geminiApiKey);
-                    if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                      parsedData.messageId = msgRef.id;
-                      parsedData.attachmentId = att.attachmentId;
-                      parsedData.filename = att.filename;
-                      parsedData.senderEmail = senderEmail;
-                      parsedData.recipientEmail = recipientEmail;
-                      if (!parsedData.claveAcceso) {
-                        parsedData.claveAcceso = msgRef.id;
-                      }
-                      messageInvoices.push(parsedData);
-                    } else {
-                      fallidas.push({
-                        messageId: msgRef.id!,
-                        filename: att.filename,
-                        error: 'Direct PDF is missing RUC, name or total in Gemini extraction',
-                      });
-                    }
-                  } catch (pdfErr: any) {
-                    fallidas.push({
-                      messageId: msgRef.id!,
-                      filename: att.filename,
-                      error: `Failed to parse direct PDF using Gemini: ${pdfErr.message || String(pdfErr)}`,
-                    });
-                  }
-                } else {
-                  fallidas.push({
-                    messageId: msgRef.id!,
-                    filename: att.filename,
-                    error: 'Gemini API key is not configured to parse direct PDF',
-                  });
-                }
-              } else {
-                fallidas.push({
-                  messageId: msgRef.id!,
-                  filename: att.filename,
-                  error: 'Direct PDF attachment data is empty',
-                });
-              }
-            } catch (err: any) {
-              console.error(`Failed to process direct PDF attachment ${att.filename}:`, err);
-              fallidas.push({
-                messageId: msgRef.id!,
-                filename: att.filename,
-                error: err.message || String(err),
-              });
-            }
+            fallidas.push({
+              messageId: msgRef.id!,
+              filename: att.filename,
+              error: PDF_WITHOUT_XML_ERROR,
+            });
           }
         }
 

@@ -251,7 +251,6 @@ describe('Authentication and security hardening', () => {
         accountEmail: 'a@empresa.com',
         sinceDate: '2026-06-01',
         supplierEmails: ['p@x.com'],
-        geminiApiKey: 'gemini-secret',
       });
       await new Promise((resolve) => setImmediate(resolve));
 
@@ -260,7 +259,7 @@ describe('Authentication and security hardening', () => {
       expect(data).toMatchObject({ apiKeyId: 'key-2', action: 'POST /scan', accountEmail: 'a@empresa.com', statusCode: 200 });
       const serialized = JSON.stringify(data);
       expect(serialized).not.toContain('sfg_secret_value');
-      expect(serialized).not.toContain('gemini-secret');
+      expect(serialized).not.toContain('p@x.com');
     });
 
     test('logs the master key as apiKeyId null', async () => {

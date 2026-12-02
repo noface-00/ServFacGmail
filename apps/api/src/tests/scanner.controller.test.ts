@@ -62,7 +62,6 @@ describe('ScannerController Integration Tests', () => {
       SERVICE_API_KEY: 'test-api-key',
       GOOGLE_CLIENT_ID: 'env-client-id',
       GOOGLE_CLIENT_SECRET: 'env-client-secret',
-      GEMINI_API_KEY: 'env-gemini-key',
       SUPPLIER_EMAILS: 'default1@test.com,default2@test.com',
       CLIENT_EMAILS: 'clientdefault1@test.com,clientdefault2@test.com',
     };
@@ -190,7 +189,8 @@ describe('ScannerController Integration Tests', () => {
           accountEmail: 'compras@empresa.com',
           supplierEmails: ['supplier@test.com'],
           sinceDate: '2026-06-01T00:00:00.000Z',
-          geminiApiKey: 'mock-gemini-key',
+          // Legacy field from the Gemini era: accepted but ignored
+          geminiApiKey: 'legacy-gemini-key',
         });
 
       expect(response.status).toBe(200);
@@ -205,7 +205,6 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         supplierEmails: ['supplier@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
-        geminiApiKey: 'mock-gemini-key',
         q: undefined,
       });
     });
@@ -345,7 +344,6 @@ describe('ScannerController Integration Tests', () => {
           accountEmail: 'ventas@empresa.com',
           clientEmails: ['cliente@test.com'],
           sinceDate: '2026-06-01T00:00:00.000Z',
-          geminiApiKey: 'mock-gemini-key',
         });
 
       expect(response.status).toBe(200);
@@ -360,7 +358,6 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         clientEmails: ['cliente@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
-        geminiApiKey: 'mock-gemini-key',
         q: undefined,
         accountEmail: 'ventas@empresa.com',
       });
