@@ -1,7 +1,8 @@
+// First import: modules below read their limits from the env when they load.
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
-import dotenv from 'dotenv';
 import { ScannerController } from './scanner.controller.js';
 import { AccountsController } from './accounts.controller.js';
 import { ApiKeysController } from './api-keys.controller.js';
@@ -17,9 +18,6 @@ import {
   createApiKeySchema,
   emailParamSchema,
 } from './validation.js';
-
-// Load environment variables
-dotenv.config();
 
 const app = express();
 const port = process.env.PORT || 3005;
