@@ -51,8 +51,9 @@ COPY apps/api/prisma ./apps/api/prisma
 # Install only production dependencies for the API package
 RUN pnpm install --frozen-lockfile --prod --filter @servfac/api
 
-# Copy compiled code from builder
+# Copy compiled code from builder, and the public pages (home, privacy, terms) it serves
 COPY --from=builder /repo/apps/api/dist ./apps/api/dist
+COPY apps/api/public ./apps/api/public
 
 WORKDIR /repo/apps/api
 

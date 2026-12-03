@@ -356,13 +356,54 @@ Lista las cuentas de Gmail conectadas (nunca expone tokens). Requiere `x-api-key
   ```
 
 ### 8. `DELETE /accounts/:email`
-Desconecta una cuenta de Gmail (elimina sus tokens de la base de datos). Requiere `x-api-key`.
+Desconecta una cuenta de Gmail: elimina sus tokens y, en cascada, la caché de facturas extraídas (`ProcessedMessage`). Requiere la clave maestra.
 
 * **Respuesta (`200 OK`):**
   ```json
   { "userMessage": "Cuenta desconectada correctamente.", "email": "compras@empresa.com" }
   ```
   Responde `404` si la cuenta indicada no está conectada.
+
+### Páginas públicas (`/`, `/privacidad`, `/terminos`)
+Las sirve el propio servicio desde `apps/api/public/`, sin `x-api-key`. Son las páginas de inicio, política de privacidad y términos que Google exige en la pantalla de consentimiento. Si cambia lo que el servicio lee o guarda de Gmail, hay que actualizar `privacidad.html` en el mismo cambio, porque Google la contrasta con el uso real del permiso.
+
+---
+
+## Configurar Google Cloud para FactMail
+
+`gmail.readonly` es un **scope restringido**. Para que lo usen cuentas externas en producción, Google exige verificar la app y una evaluación de seguridad anual (CASA) hecha por un laboratorio autorizado. Ese proceso es de pago y tarda semanas. Mientras tanto, la app funciona en modo **Testing**: hasta 100 usuarios de prueba, y los refresh tokens caducan a los 7 días, así que cada cuenta hay que volver a conectarla por semana (el servicio responde `409` cuando eso pasa).
+
+1. **Dominio:** apunta el DNS de tu dominio (`DOMAIN`) al servidor, despliega con Caddy o Dokploy y comprueba que `https://<DOMAIN>/`, `/privacidad` y `/terminos` cargan.
+2. **Verificar el dominio** en [Google Search Console](https://search.google.com/search-console) con la misma cuenta de Google que administra el proyecto (registro DNS TXT).
+3. **Proyecto y API:** en [Google Cloud Console](https://console.cloud.google.com/) crea un proyecto y habilita la **Gmail API**.
+4. **Google Auth Platform → Branding:**
+   * Nombre de la app: `FactMail`. Correo de asistencia y contacto del desarrollador: el de contacto.
+   * Página principal: `https://<DOMAIN>/`. Política de privacidad: `https://<DOMAIN>/privacidad`. Términos: `https://<DOMAIN>/terminos`.
+   * Dominios autorizados: tu dominio raíz (por ejemplo `tu-dominio.com`).
+5. **Audience:** tipo de usuario **External**, estado **Testing**. Añade como *test users* las cuentas de Gmail que vas a conectar.
+6. **Data access:** añade solo `https://www.googleapis.com/auth/gmail.readonly`.
+7. **Clients:** crea un cliente OAuth de tipo **Web application** con el URI de redirección `https://<DOMAIN>/auth/google/callback`. Copia el ID y el secreto a `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET`, y pon el mismo URI en `GOOGLE_REDIRECT_URI`.
+   * Para pruebas locales añade también `http://localhost:3005/auth/google/callback`. Google acepta `http` solo para `localhost`.
+8. **Publicar (cuando toque):** en *Audience* pulsa *Publish app* y envía la verificación. Google pide justificar el uso del scope y un vídeo que muestre el flujo de consentimiento y el uso de los datos, y después la evaluación CASA.
+
+### Prueba del flujo completo
+
+Con el servicio desplegado (o en local con `pnpm run dev`) y `SERVICE_API_KEY` en el entorno:
+
+```bash
+BASE=https://<DOMAIN>   # o http://localhost:3005
+# 1. URL de consentimiento: ábrela en el navegador con una cuenta de prueba y acepta
+curl -s -H "x-api-key: $SERVICE_API_KEY" $BASE/auth/google/login
+# 2. La cuenta aparece conectada
+curl -s -H "x-api-key: $SERVICE_API_KEY" $BASE/accounts
+# 3. Escaneo; repetirlo debe devolver "cached" igual al número de mensajes
+curl -s -X POST $BASE/scan -H "x-api-key: $SERVICE_API_KEY" -H 'Content-Type: application/json' \
+  -d '{"accountEmail":"<cuenta>","supplierEmails":["<proveedor>"],"sinceDate":"2026-01-01"}'
+# 4. Descarga del PDF de una factura (messageId y attachmentId salen del paso 3)
+curl -s -o factura.pdf "$BASE/download-pdf?accountEmail=<cuenta>&messageId=<id>&attachmentId=<att>" -H "x-api-key: $SERVICE_API_KEY"
+# 5. Desconexión: borra tokens y caché
+curl -s -X DELETE -H "x-api-key: $SERVICE_API_KEY" $BASE/accounts/<cuenta>
+```
 
 ---
 

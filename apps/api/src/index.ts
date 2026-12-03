@@ -1,5 +1,6 @@
 // First import: modules below read their limits from the env when they load.
 import 'dotenv/config';
+import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
@@ -29,6 +30,9 @@ app.set('trust proxy', /^\d+$/.test(trustProxy) ? parseInt(trustProxy, 10) : tru
 
 // Middleware
 app.use(helmet());
+
+// Public pages Google requires for the OAuth consent screen: home (/), /privacidad and /terminos.
+app.use(express.static(path.join(__dirname, '../public'), { extensions: ['html'] }));
 
 // This service is called server-to-server; no browser origin is allowed unless CORS_ORIGINS lists it.
 const corsOrigins = (process.env.CORS_ORIGINS || '')

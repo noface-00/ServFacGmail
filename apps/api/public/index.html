@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FactMail · Lectura automática de facturas desde Gmail</title>
+  <meta name="description" content="FactMail encuentra las facturas electrónicas que llegan a tu Gmail y extrae sus datos para tu sistema contable.">
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; line-height: 1.6; color: #1f2933; max-width: 46rem; margin: 0 auto; padding: 2rem 1.25rem 4rem; }
+    h1 { font-size: 2rem; margin-bottom: .25rem; }
+    h2 { font-size: 1.2rem; margin-top: 2rem; }
+    .lead { font-size: 1.15rem; color: #3e4c59; }
+    footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid #e4e7eb; font-size: .9rem; color: #616e7c; }
+    a { color: #0b5cad; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>FactMail</h1>
+    <p class="lead">FactMail encuentra las facturas electrónicas que llegan a tu cuenta de Gmail y extrae sus datos para que tu sistema contable o de gestión no tenga que copiarlos a mano.</p>
+
+    <h2>Qué hace</h2>
+    <ul>
+      <li>Busca en tu Gmail los correos de los proveedores o clientes que indiques y que traen facturas adjuntas (XML, PDF o ZIP).</li>
+      <li>Lee esos adjuntos y extrae el emisor (RUC/RUT), el número, la fecha, los totales, los impuestos y las líneas de la factura. Reconoce los formatos de Ecuador (SRI), Chile (DTE), Perú y Colombia (UBL) y México (CFDI), además de facturas comerciales en PDF.</li>
+      <li>Entrega esos datos al sistema de gestión de la empresa que conectó la cuenta.</li>
+    </ul>
+
+    <h2>Cómo usa tu cuenta de Google</h2>
+    <p>FactMail pide un único permiso: <strong>ver tus correos de Gmail en modo de solo lectura</strong> (<code>gmail.readonly</code>). No puede enviar, borrar ni modificar correos. Solo procesa los correos que coinciden con la búsqueda de facturas, y de ellos solo sus adjuntos de facturas y las direcciones de remitente y destinatario.</p>
+    <p>Puedes desconectar FactMail en cualquier momento desde <a href="https://myaccount.google.com/permissions">la página de permisos de tu cuenta de Google</a>, o escribiendo al correo de contacto para pedir que se borren tus datos.</p>
+
+    <h2>Más información</h2>
+    <ul>
+      <li><a href="/privacidad">Política de privacidad</a></li>
+      <li><a href="/terminos">Términos y condiciones</a></li>
+    </ul>
+  </main>
+  <footer>
+    FactMail · Responsable: Kevin Mora, Ecuador · Contacto: <a href="mailto:morakevin259@gmail.com">morakevin259@gmail.com</a>
+  </footer>
+</body>
+</html>
