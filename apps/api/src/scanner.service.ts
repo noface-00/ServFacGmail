@@ -1,5 +1,4 @@
 import { google, Auth, gmail_v1 } from 'googleapis';
-import * as fs from 'fs';
 import AdmZip from 'adm-zip';
 import * as xml2js from 'xml2js';
 import {
@@ -53,6 +52,8 @@ export interface ParsedInvoiceData {
   recipientEmail?: string;
   /** Where the data came from: the structured XML or the PDF's text (rule-based, less reliable). */
   origen?: 'xml' | 'pdf';
+  /** Only set from XML. A credit note's total is positive: subtract it, don't add it. */
+  tipoDocumento?: 'factura' | 'notaCredito';
   /** Set on PDF results when the total is missing or does not match subtotal + iva. */
   needsReview?: boolean;
 }
@@ -119,7 +120,7 @@ export interface InvoiceCache {
  * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
  * whenever a parser change should be re-applied to messages that were already scanned.
  */
-export const PARSER_VERSION = 1;
+export const PARSER_VERSION = 2;
 
 const MAX_MESSAGES_PER_SCAN = 500;
 
@@ -201,8 +202,12 @@ export function dedupeInvoices(facturas: ParsedInvoiceData[]): { unique: ParsedI
   return { unique, duplicados };
 }
 
+/** Prefix of the `fallidas` error when Gmail fails to return an attachment's data. */
+export const GMAIL_DOWNLOAD_ERROR = 'Gmail download failed';
+
 /** Groups failure messages into stable categories for the summary. */
 function failureType(error: string): string {
+  if (error.startsWith(GMAIL_DOWNLOAD_ERROR)) return 'gmail';
   if (error === PDF_NO_TEXT_ERROR) return 'pdfSinTexto';
   if (error === PDF_MISSING_FIELDS_ERROR) return 'pdfSinCampos';
   if (error.startsWith(PDF_TOO_LARGE_ERROR)) return 'pdfDemasiadoGrande';
@@ -252,18 +257,6 @@ export function normalizeDate(raw: string): string {
 
 function emptyScanResult(): ScanResult {
   return { facturas: [], fallidas: [], truncated: false, cached: 0, resumen: summarize(0, [], [], 0, 0) };
-}
-
-export interface ScanResponseItem {
-  gmailMessageId: string;
-  gmailAttachmentId: string;
-  filename: string;
-  mimeType: string;
-  fileBase64: string;
-  emailSubject: string;
-  emailDate: string;
-  senderEmail: string;
-  parsedData?: ParsedInvoiceData;
 }
 
 export class ScannerService {
@@ -365,12 +358,12 @@ export class ScannerService {
         }
       }
     } else if (format === 'UBL') {
-      const invoiceLinesRaw = obj['cac:InvoiceLine'] || obj.InvoiceLine || [];
+      const invoiceLinesRaw = obj['cac:InvoiceLine'] || obj.InvoiceLine || obj['cac:CreditNoteLine'] || obj.CreditNoteLine || [];
       const lines = Array.isArray(invoiceLinesRaw) ? invoiceLinesRaw : [invoiceLinesRaw];
       for (const line of lines) {
         const itemNode = this.findDeepValue(line, 'item');
         const nombre = this.getText(this.findDeepValue(itemNode, 'description') || this.findDeepValue(itemNode, 'name'));
-        const cantidad = parseFloat(this.getText(this.findDeepValue(line, 'invoicedquantity') || this.findDeepValue(line, 'quantity')) || '1');
+        const cantidad = parseFloat(this.getText(this.findDeepValue(line, 'invoicedquantity') || this.findDeepValue(line, 'creditedquantity') || this.findDeepValue(line, 'quantity')) || '1');
         
         const priceNode = this.findDeepValue(line, 'price');
         const precioUnitario = parseFloat(this.getText(this.findDeepValue(priceNode, 'priceamount') || this.findDeepValue(line, 'priceamount')) || '0');
@@ -410,7 +403,7 @@ export class ScannerService {
       const comprobanteRaw = this.findDeepValue(result, 'comprobante');
       if (comprobanteRaw) {
         const comprobanteStr = this.getText(comprobanteRaw);
-        if (comprobanteStr && (comprobanteStr.includes('<factura') || comprobanteStr.includes('<?xml'))) {
+        if (comprobanteStr && (comprobanteStr.includes('<factura') || comprobanteStr.includes('<notaCredito') || comprobanteStr.includes('<?xml'))) {
           try {
             const innerResult = await parser.parseStringPromise(comprobanteStr);
             if (innerResult) {
@@ -425,9 +418,11 @@ export class ScannerService {
       // Determine format
       let format = 'GENERIC';
       let rootKey = '';
+      let tipoDocumento: 'factura' | 'notaCredito' = 'factura';
       for (const key in result) {
         const cleanKey = key.split(':').pop();
-        if (cleanKey === 'Invoice') {
+        if (cleanKey === 'Invoice' || cleanKey === 'CreditNote') {
+          if (cleanKey === 'CreditNote') tipoDocumento = 'notaCredito';
           format = 'UBL';
           rootKey = key;
           break;
@@ -439,7 +434,8 @@ export class ScannerService {
           format = 'CFDI';
           rootKey = key;
           break;
-        } else if (cleanKey?.toLowerCase() === 'factura') {
+        } else if (cleanKey?.toLowerCase() === 'factura' || cleanKey?.toLowerCase() === 'notacredito') {
+          if (cleanKey.toLowerCase() === 'notacredito') tipoDocumento = 'notaCredito';
           format = 'ECUADOR';
           rootKey = key;
           break;
@@ -473,6 +469,7 @@ export class ScannerService {
         const idDoc = rootNode.Documento?.[0]?.Encabezado?.[0]?.IdDoc?.[0] || this.findDeepValue(rootNode, 'iddoc');
         const folio = this.getText(this.findDeepValue(idDoc, 'folio'));
         const tipoDTE = this.getText(this.findDeepValue(idDoc, 'tipodte'));
+        if (tipoDTE === '61') tipoDocumento = 'notaCredito';
         claveAcceso = folio && ruc ? `DTE-${ruc}-${tipoDTE || '33'}-${folio}` : undefined;
         numeroFactura = folio || undefined;
         fechaEmision = this.getText(this.findDeepValue(idDoc, 'fchemis')) || undefined;
@@ -513,6 +510,8 @@ export class ScannerService {
           total = parseFloat(rootNode.$.Total || rootNode.$.total || '0');
           subtotal = parseFloat(rootNode.$.SubTotal || rootNode.$.subtotal || '0') || undefined;
           moneda = rootNode.$.Moneda || rootNode.$.moneda || undefined;
+          // CFDI type E (Egreso) is Mexico's credit note.
+          if ((rootNode.$.TipoDeComprobante || rootNode.$.tipoDeComprobante) === 'E') tipoDocumento = 'notaCredito';
           
           const folio = rootNode.$.Folio || rootNode.$.folio || '';
           const serie = rootNode.$.Serie || rootNode.$.serie || '';
@@ -548,8 +547,9 @@ export class ScannerService {
         const secuencial = this.getText(this.findDeepValue(infoTributaria, 'secuencial'));
         numeroFactura = estab && ptoEmi && secuencial ? `${estab}-${ptoEmi}-${secuencial}` : secuencial || undefined;
 
-        const infoFactura = rootNode.infoFactura?.[0] || this.findDeepValue(rootNode, 'infofactura');
-        total = parseFloat(this.getText(this.findDeepValue(infoFactura, 'importeTotal')) || '0');
+        const infoFactura = rootNode.infoFactura?.[0] || rootNode.infoNotaCredito?.[0]
+          || this.findDeepValue(rootNode, 'infofactura') || this.findDeepValue(rootNode, 'infonotacredito');
+        total = parseFloat(this.getText(this.findDeepValue(infoFactura, 'importeTotal') || this.findDeepValue(infoFactura, 'valormodificacion')) || '0');
         subtotal = parseFloat(this.getText(this.findDeepValue(infoFactura, 'totalsinimpuestos'))) || undefined;
         moneda = this.getText(this.findDeepValue(infoFactura, 'moneda')) || 'USD';
 
@@ -591,6 +591,7 @@ export class ScannerService {
 
       const response: ParsedInvoiceData = {
         origen: 'xml',
+        tipoDocumento,
         claveAcceso: claveAcceso || undefined,
         supplierRuc: ruc || undefined,
         supplierName: name || undefined,
@@ -783,9 +784,10 @@ export class ScannerService {
         }));
         const dataBase64Url = attachment.data.data;
         return dataBase64Url ? Buffer.from(dataBase64Url, 'base64') : undefined;
-      } catch (err) {
+      } catch (err: any) {
         cacheable = false;
-        throw err;
+        if (err instanceof GmailReauthRequiredError) throw err;
+        throw new Error(`${GMAIL_DOWNLOAD_ERROR}: ${err?.message || String(err)}`);
       }
     };
 
@@ -817,7 +819,7 @@ export class ScannerService {
       };
 
       // Collect all potential attachments of interest from payload
-      const attachments: { filename: string; attachmentId: string; mimeType: string }[] = [];
+      const attachments: { filename: string; attachmentId: string }[] = [];
       const collectAttachments = (parts: any[]) => {
         for (const part of parts) {
           const filename = part.filename;
@@ -828,7 +830,7 @@ export class ScannerService {
           if (filename && attachmentId) {
             const ext = filename.split('.').pop()?.toLowerCase();
             if (ext && ['pdf', 'xml', 'zip'].includes(ext)) {
-              attachments.push({ filename, attachmentId, mimeType: part.mimeType || '' });
+              attachments.push({ filename, attachmentId });
             }
           }
         }

@@ -319,6 +319,21 @@ describe('pdf-invoice.parser', () => {
       for (const p of [3, 4, 5, 6]) expect(text).not.toContain(`Page number ${p} of`);
     });
 
+    it('kills a slow read after PDF_PARSE_TIMEOUT_MS (pdf.js blocks its thread, so it runs in a worker)', async () => {
+      // Limits are read at module load: load a fresh copy with a tiny timeout and no page cap.
+      Object.assign(process.env, { PDF_PARSE_TIMEOUT_MS: '50', MAX_PDF_PAGES: '5000' });
+      let parser!: typeof import('../pdf-invoice.parser.js');
+      jest.isolateModules(() => { parser = require('../pdf-invoice.parser.js'); });
+      delete process.env.PDF_PARSE_TIMEOUT_MS;
+      delete process.env.MAX_PDF_PAGES;
+
+      // ~1 s to read in full on a laptop.
+      const slowPdf = makeMultiPagePdf(Array.from({ length: 3000 }, (_, i) => `Page number ${i + 1}`));
+      const startedAt = Date.now();
+      await expect(parser.extractPdfText(slowPdf)).rejects.toBeInstanceOf(parser.PdfTooLargeError);
+      expect(Date.now() - startedAt).toBeLessThan(500);
+    });
+
     it('reads every page of a short PDF', async () => {
       const pages = Array.from({ length: 3 }, (_, i) => `Page number ${i + 1} of the invoice document`);
       const text = await extractPdfText(makeMultiPagePdf(pages));

@@ -9,7 +9,7 @@ Gmail Invoice Scanner Service — a Node/TypeScript/Express microservice. It sea
 ## Commands
 
 ```bash
-pnpm run dev     # ts-node-dev with watch, runs src/index.ts directly (no build step)
+pnpm run dev     # nodemon + ts-node, runs src/index.ts directly (no build step)
 pnpm run build   # tsc -> dist/
 pnpm start        # node dist/index.js (requires build first)
 pnpm test         # jest (all tests)
@@ -75,8 +75,8 @@ This project is on Prisma 7, which changed several defaults from Prisma 5/6:
 For a given message, XML is preferred over PDF when both are present (XML is exact; PDF data is read from its text with rules, which is less reliable). The flow per message:
 1. If a ZIP attachment exists, decompress in memory (`adm-zip`) and look for XML/PDF inside.
 2. If an XML is found (loose or inside the ZIP), parse it with `parseXMLInvoice` — a format-detecting parser (via `findDeepValue`/`getText` helpers) covering Chile DTE, Peru/Colombia UBL, Mexico CFDI, and Ecuador SRI (including CDATA-wrapped envelopes), with a generic fallback.
-3. Only if no usable XML was found, each PDF (loose or inside the ZIP) is read locally by `src/pdf-invoice.parser.ts` — no AI, no network: `extractPdfText` (pdf.js via `pdf-parse` v2, CJS build, which runs on the main thread) gets the text layer and throws `PdfNoTextError` for scanned images, or `PdfTooLargeError` over `MAX_PDF_BYTES` / `PDF_PARSE_TIMEOUT_MS`; above `MAX_PDF_PAGES` it reads only pages 1, 2, n-1 and n (`pagesToRead`); `parseInvoiceText` detects an Ecuador SRI RIDE (fields cross-checked against the 49-digit clave de acceso, módulo 11) or falls back to a generic extractor for US/EU/Chinese commercial invoices (labelled amounts, `1,234.56`/`1.234,56`, dates, tax IDs, currency). Results carry `origen: 'pdf'` and `needsReview: true` when the total is missing or ≠ subtotal + iva (>1%). A PDF goes to `facturas` only if `hasMinimumInvoiceFields` (total + RUC/name/number); otherwise `fallidas` gets `PDF_NO_TEXT_ERROR`, `PDF_MISSING_FIELDS_ERROR` or `Failed to read PDF: …`.
-4. XML results go through `cleanParsedData` and carry `origen: 'xml'`.
+3. Only if no usable XML was found, each PDF (loose or inside the ZIP) is read locally by `src/pdf-invoice.parser.ts` — no AI, no network: `extractPdfText` (pdf.js via `pdf-parse` v2, run in a `worker_thread` that is terminated after `PDF_PARSE_TIMEOUT_MS`, because pdf.js never yields to the event loop and a main-thread timer could not stop it; the worker source is an inline JS string so it also runs under ts-jest) gets the text layer and throws `PdfNoTextError` for scanned images, or `PdfTooLargeError` over `MAX_PDF_BYTES` / `PDF_PARSE_TIMEOUT_MS`; above `MAX_PDF_PAGES` it reads only pages 1, 2, n-1 and n (`pagesToRead`); `parseInvoiceText` detects an Ecuador SRI RIDE (fields cross-checked against the 49-digit clave de acceso, módulo 11) or falls back to a generic extractor for US/EU/Chinese commercial invoices (labelled amounts, `1,234.56`/`1.234,56`, dates, tax IDs, currency). Results carry `origen: 'pdf'` and `needsReview: true` when the total is missing or ≠ subtotal + iva (>1%). A PDF goes to `facturas` only if `hasMinimumInvoiceFields` (total + RUC/name/number); otherwise `fallidas` gets `PDF_NO_TEXT_ERROR`, `PDF_MISSING_FIELDS_ERROR` or `Failed to read PDF: …`.
+4. XML results go through `cleanParsedData` and carry `origen: 'xml'` and `tipoDocumento` (`'notaCredito'` for UBL `CreditNote`, SRI `notaCredito`, DTE 61 and CFDI type `E`; otherwise `'factura'`). Credit-note totals stay positive.
 
 ### Testing approach
 

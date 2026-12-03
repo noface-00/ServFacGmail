@@ -42,9 +42,9 @@ app.use(cors({ origin: corsOrigins.length > 0 ? corsOrigins : false }));
 // Runs before body parsing so oversized/abusive requests are throttled before being parsed.
 app.use(globalLimiter);
 
-// Set limits high enough to handle base64 files transfer
-app.use(express.json({ limit: '50mb' }));
-app.use(express.urlencoded({ limit: '50mb', extended: true }));
+// Requests are a few KB; parsing runs before auth, so keep the limit small.
+app.use(express.json({ limit: '100kb' }));
+app.use(express.urlencoded({ limit: '100kb', extended: true }));
 
 // Controller instantiation
 const scannerController = new ScannerController();
