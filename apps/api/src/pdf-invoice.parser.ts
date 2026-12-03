@@ -25,6 +25,14 @@ export class PdfTooLargeError extends Error {
   }
 }
 
+/** The read hit `PDF_PARSE_TIMEOUT_MS`. Not cached: it may only have been slow because the CPU was busy. */
+export class PdfTimeoutError extends PdfTooLargeError {
+  constructor() {
+    super(`took over ${PDF_PARSE_TIMEOUT_MS} ms`);
+    this.name = 'PdfTimeoutError';
+  }
+}
+
 const MIN_TEXT_CHARS = 20;
 
 /** Limits so one big or slow PDF cannot hold up a scan (the read itself runs in a worker thread). */
@@ -80,7 +88,7 @@ function readPdfTextInWorker(buffer: Buffer): Promise<string> {
       settle();
     };
     const timer = setTimeout(
-      () => finish(() => reject(new PdfTooLargeError(`took over ${PDF_PARSE_TIMEOUT_MS} ms`))),
+      () => finish(() => reject(new PdfTimeoutError())),
       PDF_PARSE_TIMEOUT_MS,
     );
     worker.on('message', (msg: { total?: number; text?: string; error?: string }) => {

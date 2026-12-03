@@ -7,6 +7,7 @@ import {
   parseInvoiceText,
   PdfNoTextError,
   PdfTooLargeError,
+  PdfTimeoutError,
 } from './pdf-invoice.parser.js';
 import { GmailReauthRequiredError, mapWithConcurrency, positiveIntFromEnv, SCAN_CONCURRENCY, withRetry } from './gmail.util.js';
 
@@ -918,13 +919,13 @@ export class ScannerService {
       if (!hasSuccessfulXml) {
         for (const extZip of extractedZips) {
           for (const pdfFile of extZip.pdfs) {
-            await this.readPdfInvoice(pdfFile.buffer, {
+            if (!(await this.readPdfInvoice(pdfFile.buffer, {
               messageId,
               attachmentId: extZip.attachmentId,
               filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
               reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
               ...meta,
-            }, messageInvoices, fallidas);
+            }, messageInvoices, fallidas))) cacheable = false;
           }
         }
 
@@ -935,13 +936,13 @@ export class ScannerService {
               fallidas.push({ messageId, filename: att.filename, error: 'Attachment data is empty' });
               continue;
             }
-            await this.readPdfInvoice(buffer, {
+            if (!(await this.readPdfInvoice(buffer, {
               messageId,
               attachmentId: att.attachmentId,
               filename: att.filename,
               reportedFilename: att.filename,
               ...meta,
-            }, messageInvoices, fallidas);
+            }, messageInvoices, fallidas))) cacheable = false;
           } catch (err: any) {
             if (err instanceof GmailReauthRequiredError) throw err;
             console.error(`Failed to download PDF attachment ${att.filename}:`, err);
@@ -965,6 +966,7 @@ export class ScannerService {
   /**
    * Reads one PDF invoice from its text layer and adds it to `out`, or reports it in `fallidas`
    * when it is a scanned image or lacks the fields needed to identify the invoice.
+   * Returns false when the result must not be cached (the read timed out).
    */
   private async readPdfInvoice(
     buffer: Buffer,
@@ -978,12 +980,12 @@ export class ScannerService {
     },
     out: ParsedInvoiceData[],
     fallidas: FailedInvoice[],
-  ): Promise<void> {
+  ): Promise<boolean> {
     try {
       const parsed = parseInvoiceText(await extractPdfText(buffer));
       if (!hasMinimumInvoiceFields(parsed)) {
         fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_MISSING_FIELDS_ERROR });
-        return;
+        return true;
       }
       const invoice: ParsedInvoiceData = {
         ...parsed,
@@ -994,6 +996,7 @@ export class ScannerService {
       };
       if (info.recipientEmail) invoice.recipientEmail = info.recipientEmail;
       out.push(invoice);
+      return true;
     } catch (err: any) {
       if (err instanceof PdfNoTextError) {
         fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_NO_TEXT_ERROR });
@@ -1007,6 +1010,7 @@ export class ScannerService {
           error: `Failed to read PDF: ${err?.message || String(err)}`,
         });
       }
+      return !(err instanceof PdfTimeoutError);
     }
   }
 

@@ -10,7 +10,7 @@ import {
   normalizeDate,
   readZipInvoiceFiles,
 } from '../scanner.service.js';
-import { extractPdfText, PdfNoTextError } from '../pdf-invoice.parser.js';
+import { extractPdfText, PdfNoTextError, PdfTimeoutError, PdfTooLargeError } from '../pdf-invoice.parser.js';
 import { google } from 'googleapis';
 import AdmZip from 'adm-zip';
 import { GmailReauthRequiredError } from '../gmail.util.js';
@@ -1522,6 +1522,30 @@ describe('ScannerService', () => {
       expect(cache.saveMany).toHaveBeenCalledWith('compras@empresa.com', 'received', [
         { messageId: 'msg-123', result: { facturas: result.facturas, fallidas: [] } },
       ]);
+    });
+
+    test('does not cache a PDF read that timed out (it may have been CPU contention)', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('slow.pdf', 'application/pdf', Buffer.from('%PDF-1.4'));
+      mockExtractPdfText.mockRejectedValueOnce(new PdfTimeoutError());
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(result.fallidas).toEqual([expect.objectContaining({ filename: 'slow.pdf', error: expect.stringContaining('took over') })]);
+      expect(result.resumen.fallidasPorTipo).toEqual({ pdfDemasiadoGrande: 1 });
+      expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('still caches a PDF rejected for its size (deterministic)', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('big.pdf', 'application/pdf', Buffer.from('%PDF-1.4'));
+      mockExtractPdfText.mockRejectedValueOnce(new PdfTooLargeError('20.0 MB'));
+
+      await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(cache.saveMany).toHaveBeenCalledTimes(1);
     });
 
     test('does not cache a message whose attachment download failed (transient)', async () => {
