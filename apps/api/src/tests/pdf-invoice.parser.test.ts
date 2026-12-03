@@ -330,7 +330,7 @@ describe('pdf-invoice.parser', () => {
       // ~1 s to read in full on a laptop.
       const slowPdf = makeMultiPagePdf(Array.from({ length: 3000 }, (_, i) => `Page number ${i + 1}`));
       const startedAt = Date.now();
-      await expect(parser.extractPdfText(slowPdf)).rejects.toBeInstanceOf(parser.PdfTooLargeError);
+      await expect(parser.extractPdfText(slowPdf)).rejects.toBeInstanceOf(parser.PdfTimeoutError);
       expect(Date.now() - startedAt).toBeLessThan(500);
     });
 
