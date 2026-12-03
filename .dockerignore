@@ -9,7 +9,6 @@ pnpm-debug.log*
 .git/
 .gitignore
 .github/
-.agents/
 docs/
 **/scratch/
 skills-lock.json
