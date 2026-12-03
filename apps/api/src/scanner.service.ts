@@ -9,7 +9,7 @@ import {
   PdfTooLargeError,
   PdfTimeoutError,
 } from './pdf-invoice.parser.js';
-import { GmailReauthRequiredError, mapWithConcurrency, positiveIntFromEnv, SCAN_CONCURRENCY, withRetry } from './gmail.util.js';
+import { GmailReauthRequiredError, isRetryableGmailError, mapWithConcurrency, positiveIntFromEnv, SCAN_CONCURRENCY, withRetry } from './gmail.util.js';
 
 export interface ScanRequest {
   authClient: Auth.OAuth2Client;
@@ -1026,221 +1026,114 @@ export class ScannerService {
   }): Promise<{ filename: string; mimeType: string; buffer: Buffer }> {
     const gmail = google.gmail({ version: 'v1', auth: params.authClient });
 
+    const messageId = params.gmailMessageId;
+
     // 1. Fetch message details to find the attachment metadata (filename, mimeType)
-    const msg = await withRetry(() => gmail.users.messages.get({
-      userId: 'me',
-      id: params.gmailMessageId,
-    }));
+    const msg = await withRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId }));
 
-
-
-    // Find the part matching the attachmentId
-    let targetPart: any = null;
-    const cleanTargetId = decodeURIComponent(params.gmailAttachmentId).trim();
-
-    const findPart = (parts: any[]) => {
-      for (const part of parts) {
-        if (targetPart) return;
-        
-        const currentId = part.body?.attachmentId;
-        if (currentId) {
-          const cleanCurrentId = currentId.trim();
-          // Match exactly, or match by prefix if target ID was truncated (typically due to DB VARCHAR or copy-paste limits)
-          if (cleanCurrentId === cleanTargetId || 
-              (cleanTargetId.length >= 50 && cleanCurrentId.startsWith(cleanTargetId))) {
-            targetPart = part;
-            return;
-          }
-        }
-        
-        if (part.parts && part.parts.length > 0) {
-          findPart(part.parts);
-        }
-      }
-    };
-
-    if (msg.data.payload?.parts) {
-      findPart(msg.data.payload.parts);
-    } else if (msg.data.payload?.body?.attachmentId) {
-      const cleanCurrentId = msg.data.payload.body.attachmentId.trim();
-      if (cleanCurrentId === cleanTargetId || 
-          (cleanTargetId.length >= 50 && cleanCurrentId.startsWith(cleanTargetId))) {
-        targetPart = msg.data.payload;
-      }
-    }
-
-    // Collect all attachment parts for fallbacks
     const allAttachmentParts: any[] = [];
     const collectAttachmentParts = (parts: any[]) => {
       for (const part of parts) {
-        if (part.body?.attachmentId) {
-          allAttachmentParts.push(part);
-        }
-        if (part.parts && part.parts.length > 0) {
-          collectAttachmentParts(part.parts);
-        }
+        if (part.body?.attachmentId) allAttachmentParts.push(part);
+        if (part.parts?.length) collectAttachmentParts(part.parts);
       }
     };
-    if (msg.data.payload?.parts) {
-      collectAttachmentParts(msg.data.payload.parts);
-    } else if (msg.data.payload?.body?.attachmentId) {
-      allAttachmentParts.push(msg.data.payload);
-    }
+    const payload = msg.data.payload;
+    if (payload) collectAttachmentParts(payload.parts ?? [payload]);
 
-    // Swap logic to prioritize PDF over ZIP or XML
-    if (targetPart && cleanTargetId.length >= 50) {
-      const ext = targetPart.filename?.split('.').pop()?.toLowerCase();
-      if (ext !== 'pdf') {
-        // 1. Prioritize direct PDF
-        const directPdf = allAttachmentParts.find(p => {
-          const pExt = p.filename?.split('.').pop()?.toLowerCase();
-          return pExt === 'pdf';
-        });
-        if (directPdf) {
-          console.log(`Matched part ${targetPart.filename} is not a PDF, but found direct PDF attachment ${directPdf.filename}. Swapping.`);
-          targetPart = directPdf;
-        } else if (ext === 'xml') {
-          // 2. Fallback to ZIP if current is XML and ZIP exists
-          const zipPart = allAttachmentParts.find(p => {
-            const pExt = p.filename?.split('.').pop()?.toLowerCase();
-            return pExt === 'zip';
-          });
-          if (zipPart) {
-            console.log(`Matched part ${targetPart.filename} is XML, but found ZIP attachment ${zipPart.filename}. Swapping.`);
-            targetPart = zipPart;
-          }
-        }
+    const extOf = (name?: string) => name?.split('.').pop()?.toLowerCase();
+    const firstWithExt = (ext: string) => allAttachmentParts.find((p) => extOf(p.filename) === ext);
+    /** The part to serve instead of a non-PDF one: the message's PDF, or the ZIP for an XML. */
+    const swapFor = (ext?: string) =>
+      ext === 'pdf' ? undefined : (firstWithExt('pdf') ?? (ext === 'xml' ? firstWithExt('zip') : undefined));
+    const fetchAttachment = async (id: string): Promise<Buffer | undefined> => {
+      const attachment = await withRetry(() => gmail.users.messages.attachments.get({ userId: 'me', messageId, id }));
+      const data = attachment?.data?.data;
+      return data ? Buffer.from(data, 'base64') : undefined;
+    };
+
+    // Gmail attachment ids change between fetches and callers may store them truncated, so a long
+    // id also matches by prefix and enables the swaps and fallbacks below.
+    const cleanTargetId = decodeURIComponent(params.gmailAttachmentId).trim();
+    const lenient = cleanTargetId.length >= 50;
+    let targetPart: any = allAttachmentParts.find((p) => {
+      const id = p.body.attachmentId.trim();
+      return id === cleanTargetId || (lenient && id.startsWith(cleanTargetId));
+    });
+
+    if (targetPart && lenient) {
+      const swap = swapFor(extOf(targetPart.filename));
+      if (swap) {
+        console.log(`Matched part ${targetPart.filename} is not a PDF, serving ${swap.filename} instead.`);
+        targetPart = swap;
       }
     }
 
-    // Fallback logic if targetPart is not found
-    if (!targetPart && cleanTargetId.length >= 50) {
-      // Fallback 1: If there is exactly one attachment in the message, use it
-      if (allAttachmentParts.length === 1) {
-        targetPart = allAttachmentParts[0];
-        console.log(`Fallback: exact match not found for attachmentId, but message has exactly one attachment. Using: ${targetPart.filename}`);
-      } else if (allAttachmentParts.length > 1) {
-        // Fallback 2: Look for a PDF/ZIP attachment
-        const pdfOrZipParts = allAttachmentParts.filter(p => {
-          const ext = p.filename?.split('.').pop()?.toLowerCase();
-          return ext === 'pdf' || ext === 'zip';
-        });
-        if (pdfOrZipParts.length === 1) {
-          targetPart = pdfOrZipParts[0];
-          console.log(`Fallback: exact match not found for attachmentId, but found exactly one PDF/ZIP. Using: ${targetPart.filename}`);
-        } else if (params.targetPdfFilename) {
-          const nameMatch = allAttachmentParts.find(p => p.filename === params.targetPdfFilename);
-          if (nameMatch) {
-            targetPart = nameMatch;
-            console.log(`Fallback: exact match not found for attachmentId, but found filename match. Using: ${targetPart.filename}`);
-          }
-        }
-      }
+    if (!targetPart && lenient) {
+      // Fallback: the only attachment, else the only PDF/ZIP, else the one with the requested name.
+      const pdfOrZip = allAttachmentParts.filter((p) => ['pdf', 'zip'].includes(extOf(p.filename) ?? ''));
+      targetPart =
+        allAttachmentParts.length === 1 ? allAttachmentParts[0]
+        : pdfOrZip.length === 1 ? pdfOrZip[0]
+        : allAttachmentParts.find((p) => params.targetPdfFilename && p.filename === params.targetPdfFilename);
+      if (targetPart) console.log(`Fallback: exact match not found for attachmentId. Using: ${targetPart.filename}`);
     }
 
-    let attachmentBuffer: Buffer;
+    let attachmentBuffer: Buffer | undefined;
     let filename = params.targetPdfFilename || 'attachment';
     let mimeType = 'application/octet-stream';
 
     if (targetPart) {
       filename = targetPart.filename || filename;
       mimeType = targetPart.mimeType || mimeType;
-
-      const attachment = await gmail.users.messages.attachments.get({
-        userId: 'me',
-        messageId: params.gmailMessageId,
-        id: targetPart.body.attachmentId,
-      });
-
-      const dataBase64Url = attachment?.data?.data;
-      if (!dataBase64Url) {
+      attachmentBuffer = await fetchAttachment(targetPart.body.attachmentId);
+      if (!attachmentBuffer) {
         throw new Error(`No data found for attachment ${targetPart.body.attachmentId}`);
       }
-      attachmentBuffer = Buffer.from(dataBase64Url, 'base64');
     } else {
-      // Fallback 3: Try fetching directly using the provided attachmentId
+      // Fallback: the id is not in the message payload, so try it directly.
+      console.log(`Fallback: targetPart not found in message payload. Trying direct get for ID: ${params.gmailAttachmentId}`);
       try {
-        console.log(`Fallback: targetPart not found in message payload. Trying direct get for ID: ${params.gmailAttachmentId}`);
-        const attachment = await gmail.users.messages.attachments.get({
-          userId: 'me',
-          messageId: params.gmailMessageId,
-          id: params.gmailAttachmentId,
-        });
-
-        const dataBase64Url = attachment?.data?.data;
-        if (!dataBase64Url) {
-          throw new Error(`No data found for attachment ${params.gmailAttachmentId}`);
-        }
-        attachmentBuffer = Buffer.from(dataBase64Url, 'base64');
-
-        // Detect type from buffer signature
-        let isXml = false;
-        const signature = attachmentBuffer.slice(0, 4).toString('hex');
-        if (signature === '504b0304') { // PK\x03\x04
-          mimeType = 'application/zip';
-          filename = filename.endsWith('.zip') ? filename : `${filename}.zip`;
-        } else if (attachmentBuffer.slice(0, 4).toString('utf-8') === '%PDF') {
-          mimeType = 'application/pdf';
-          filename = filename.endsWith('.pdf') ? filename : `${filename}.pdf`;
-        } else if (attachmentBuffer.slice(0, 10).toString('utf-8').trim().startsWith('<')) {
-          isXml = true;
-          mimeType = 'application/xml';
-          filename = filename.endsWith('.xml') ? filename : `${filename}.xml`;
-        }
-
-        // If it is not a PDF, check if we should swap it to a direct PDF/ZIP from message parts
-        if (mimeType !== 'application/pdf') {
-          // 1. Prioritize direct PDF
-          const directPdf = allAttachmentParts.find(p => {
-            const pExt = p.filename?.split('.').pop()?.toLowerCase();
-            return pExt === 'pdf';
-          });
-          if (directPdf) {
-            console.log(`Fallback direct fetch retrieved non-PDF, but found direct PDF attachment ${directPdf.filename} in message. Swapping.`);
-            const pdfAttachment = await gmail.users.messages.attachments.get({
-              userId: 'me',
-              messageId: params.gmailMessageId,
-              id: directPdf.body.attachmentId,
-            });
-            const pdfDataBase64Url = pdfAttachment?.data?.data;
-            if (pdfDataBase64Url) {
-              attachmentBuffer = Buffer.from(pdfDataBase64Url, 'base64');
-              filename = directPdf.filename;
-              mimeType = directPdf.mimeType || 'application/pdf';
-            }
-          } else if (mimeType === 'application/xml') {
-            // 2. Swap XML to ZIP
-            const zipPart = allAttachmentParts.find(p => {
-              const pExt = p.filename?.split('.').pop()?.toLowerCase();
-              return pExt === 'zip';
-            });
-            if (zipPart) {
-              console.log(`Fallback direct fetch retrieved XML, but found ZIP attachment ${zipPart.filename} in message. Swapping.`);
-              const zipAttachment = await gmail.users.messages.attachments.get({
-                userId: 'me',
-                messageId: params.gmailMessageId,
-                id: zipPart.body.attachmentId,
-              });
-              const zipDataBase64Url = zipAttachment?.data?.data;
-              if (zipDataBase64Url) {
-                attachmentBuffer = Buffer.from(zipDataBase64Url, 'base64');
-                filename = zipPart.filename;
-                mimeType = zipPart.mimeType || 'application/zip';
-              }
-            }
-          }
-        }
+        attachmentBuffer = await fetchAttachment(params.gmailAttachmentId);
       } catch (err: any) {
-        const availableIds = allAttachmentParts.map(p => p.body?.attachmentId).filter(Boolean);
+        // Gmail rejecting the id means "not found"; quota, server and auth errors must surface as such.
+        if (err instanceof GmailReauthRequiredError || isRetryableGmailError(err)) throw err;
+      }
+      if (!attachmentBuffer) {
+        const availableIds = allAttachmentParts.map((p) => p.body?.attachmentId).filter(Boolean);
         console.error(`Attachment matching "${params.gmailAttachmentId}" not found. Available IDs:`, availableIds);
-        throw new Error(`Attachment with ID ${params.gmailAttachmentId} not found in message ${params.gmailMessageId}`);
+        throw new Error(`Attachment with ID ${params.gmailAttachmentId} not found in message ${messageId}`);
+      }
+
+      // Detect the type from the content signature.
+      const withExt = (ext: string) => (filename.endsWith(`.${ext}`) ? filename : `${filename}.${ext}`);
+      if (attachmentBuffer.subarray(0, 4).toString('hex') === '504b0304') { // PK\x03\x04
+        mimeType = 'application/zip';
+        filename = withExt('zip');
+      } else if (attachmentBuffer.subarray(0, 4).toString('utf-8') === '%PDF') {
+        mimeType = 'application/pdf';
+        filename = withExt('pdf');
+      } else if (attachmentBuffer.subarray(0, 10).toString('utf-8').trim().startsWith('<')) {
+        mimeType = 'application/xml';
+        filename = withExt('xml');
+      }
+
+      const swap = swapFor(mimeType.split('/')[1]);
+      if (swap) {
+        console.log(`Direct fetch returned ${mimeType}, serving ${swap.filename} from the message instead.`);
+        const swapped = await fetchAttachment(swap.body.attachmentId);
+        if (swapped) {
+          attachmentBuffer = swapped;
+          filename = swap.filename;
+          mimeType = swap.mimeType || `application/${extOf(swap.filename)}`;
+        }
       }
     }
 
     const ext = filename.split('.').pop()?.toLowerCase();
 
     if (ext !== 'pdf' && ext !== 'zip') {
-      throw new Error(`No PDF or ZIP attachment found in message ${params.gmailMessageId}`);
+      throw new Error(`No PDF or ZIP attachment found in message ${messageId}`);
     }
 
     // 3. Handle ZIP files (same size limits as the scan)

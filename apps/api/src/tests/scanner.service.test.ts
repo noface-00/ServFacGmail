@@ -959,6 +959,46 @@ describe('ScannerService', () => {
       expect(result.buffer.toString()).toBe('inner-pdf-data');
     });
 
+    describe('Gmail errors while downloading (#29)', () => {
+      const gmailError = (status: number) => Object.assign(new Error(`Gmail ${status}`), { response: { status } });
+      const pdfPayload = {
+        data: { id: 'msg-123', payload: { parts: [{ filename: 'factura.pdf', mimeType: 'application/pdf', body: { attachmentId: 'att-555' } }] } },
+      };
+
+      test('retries a transient error and returns the PDF', async () => {
+        mockGet.mockResolvedValue(pdfPayload);
+        mockAttachmentsGet
+          .mockRejectedValueOnce(gmailError(503))
+          .mockResolvedValueOnce({ data: { data: Buffer.from('%PDF-ok').toString('base64') } });
+
+        const download = scannerService.downloadInvoicePDF({ gmailMessageId: 'msg-123', gmailAttachmentId: 'att-555', authClient: {} as any });
+        await jest.runAllTimersAsync();
+
+        expect((await download).buffer.toString()).toBe('%PDF-ok');
+        expect(mockAttachmentsGet).toHaveBeenCalledTimes(2);
+      });
+
+      test('does not report a persistent rate limit on the direct fetch as "not found"', async () => {
+        mockGet.mockResolvedValue({ data: { id: 'msg-123', payload: { parts: [] } } });
+        mockAttachmentsGet.mockRejectedValue(gmailError(429));
+
+        const assertion = expect(
+          scannerService.downloadInvoicePDF({ gmailMessageId: 'msg-123', gmailAttachmentId: 'att-gone', authClient: {} as any }),
+        ).rejects.toThrow('Gmail 429');
+        await jest.runAllTimersAsync();
+        await assertion;
+      });
+
+      test('still reports an id Gmail rejects as "not found"', async () => {
+        mockGet.mockResolvedValue({ data: { id: 'msg-123', payload: { parts: [] } } });
+        mockAttachmentsGet.mockRejectedValue(gmailError(400));
+
+        await expect(
+          scannerService.downloadInvoicePDF({ gmailMessageId: 'msg-123', gmailAttachmentId: 'att-gone', authClient: {} as any }),
+        ).rejects.toThrow('Attachment with ID att-gone not found in message msg-123');
+      });
+    });
+
     test('should throw error if attachment not found in message parts', async () => {
       mockGet.mockResolvedValue({
         data: {
