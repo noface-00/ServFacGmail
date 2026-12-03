@@ -39,7 +39,7 @@ Este documento detalla el plan de mejoras estructurado en 3 fases de acuerdo a s
 | **12** | **Concurrencia Controlada (Tope por Buzón)** | Los mensajes se procesan en paralelo con `mapWithConcurrency` (`SCAN_CONCURRENCY`, por defecto 8, muy por debajo de la cuota de 250 unidades/s por usuario) y `withRetry` absorbe los 429. | **Listo (Completado)** |
 
 | **13** | **Caché de mensajes procesados** | Tabla `ProcessedMessage` (por cuenta, dirección y mensaje, con `PARSER_VERSION`): un reescaneo solo descarga los mensajes nuevos. Los fallos transitorios no se guardan; se borra en cascada con la cuenta. | **Listo (Completado)** |
-| **14** | **Límites de PDF y ZIP** | pdf.js corre en el hilo principal: tope de tamaño (15 MB), de tiempo (10 s) y de páginas (solo las 2 primeras y las 2 últimas a partir de 7). ZIP: máximo 50 archivos y 30 MB descomprimidos. | **Listo (Completado)** |
+| **14** | **Límites de PDF y ZIP** | pdf.js corre en un `worker_thread`, que se termina al pasar el tope de tiempo (10 s); también hay tope de tamaño (15 MB) y de páginas (solo las 2 primeras y las 2 últimas a partir de 7). ZIP: máximo 50 archivos y 30 MB descomprimidos. | **Listo (Completado)** |
 | **15** | **Calidad de datos** | Ya no se inventa `claveAcceso` con el `messageId`; las facturas repetidas se deduplican (XML gana a PDF); `fechaEmision` del XML se normaliza a `YYYY-MM-DD`. | **Listo (Completado)** |
 | **16** | **Retención del AuditLog** | `audit-retention.ts` borra las filas de más de `AUDIT_RETENTION_DAYS` (90) al arrancar y cada 24 h. | **Listo (Completado)** |
 

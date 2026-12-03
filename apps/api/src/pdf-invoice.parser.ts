@@ -1,5 +1,6 @@
-import { PDFParse } from 'pdf-parse';
+import { Worker } from 'node:worker_threads';
 import type { ParsedInvoiceData, ParsedItem } from './scanner.service.js';
+import { positiveIntFromEnv } from './gmail.util.js';
 
 /**
  * Local (no AI) PDF invoice reader: extracts the PDF text layer with pdf.js (via `pdf-parse`)
@@ -26,12 +27,7 @@ export class PdfTooLargeError extends Error {
 
 const MIN_TEXT_CHARS = 20;
 
-function positiveIntFromEnv(name: string, fallback: number): number {
-  const value = Number(process.env[name]);
-  return Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-/** pdf.js runs on the main thread, so these limits keep one big PDF from stalling every request. */
+/** Limits so one big or slow PDF cannot hold up a scan (the read itself runs in a worker thread). */
 export const MAX_PDF_BYTES = positiveIntFromEnv('MAX_PDF_BYTES', 15 * 1024 * 1024);
 export const MAX_PDF_PAGES = positiveIntFromEnv('MAX_PDF_PAGES', 6);
 export const PDF_PARSE_TIMEOUT_MS = positiveIntFromEnv('PDF_PARSE_TIMEOUT_MS', 10_000);
@@ -45,33 +41,69 @@ export function pagesToRead(total: number, maxPages = MAX_PDF_PAGES): number[] |
   return [...new Set([1, 2, total - 1, total])].filter((p) => p >= 1 && p <= total);
 }
 
+/**
+ * Worker-thread source. pdf.js never yields to the event loop while it parses, so a timer on the
+ * main thread cannot stop it; a worker can be killed. Plain JS (eval) so it also runs under ts-jest.
+ * It asks the main thread which pages to read (`pagesToRead`) once it knows the page count.
+ */
+const PDF_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+const { PDFParse } = require(workerData.pdfParsePath);
+(async () => {
+  const parser = new PDFParse({ data: workerData.data });
+  try {
+    const { total } = await parser.getInfo();
+    parentPort.postMessage({ total });
+    const partial = await new Promise((resolve) => parentPort.once('message', resolve));
+    const result = await parser.getText(partial ? { partial } : {});
+    parentPort.postMessage({ text: result.text || '' });
+  } finally {
+    await parser.destroy();
+  }
+})().catch((err) => parentPort.postMessage({ error: String((err && err.message) || err) }));
+`;
+
+/** Reads the PDF text layer in a worker that is terminated after `PDF_PARSE_TIMEOUT_MS`. */
+function readPdfTextInWorker(buffer: Buffer): Promise<string> {
+  return new Promise((resolve, reject) => {
+    // A copy, so transferring it to the worker does not detach the caller's buffer.
+    const data = new Uint8Array(buffer);
+    const worker = new Worker(PDF_WORKER_SOURCE, {
+      eval: true,
+      workerData: { data, pdfParsePath: require.resolve('pdf-parse') },
+      transferList: [data.buffer],
+    });
+    // Later calls are no-ops: a promise settles once, and terminate() on a dead worker is harmless.
+    const finish = (settle: () => void) => {
+      clearTimeout(timer);
+      void worker.terminate();
+      settle();
+    };
+    const timer = setTimeout(
+      () => finish(() => reject(new PdfTooLargeError(`took over ${PDF_PARSE_TIMEOUT_MS} ms`))),
+      PDF_PARSE_TIMEOUT_MS,
+    );
+    worker.on('message', (msg: { total?: number; text?: string; error?: string }) => {
+      if (msg.total !== undefined) worker.postMessage(pagesToRead(msg.total));
+      else if (msg.text !== undefined) finish(() => resolve(msg.text!));
+      else finish(() => reject(new Error(msg.error)));
+    });
+    worker.on('error', (err) => finish(() => reject(err)));
+    worker.on('exit', (code) => finish(() => reject(new Error(`PDF worker exited with code ${code}`))));
+  });
+}
+
 export async function extractPdfText(buffer: Buffer): Promise<string> {
   if (buffer.length > MAX_PDF_BYTES) {
     throw new PdfTooLargeError(`${(buffer.length / 1024 / 1024).toFixed(1)} MB`);
   }
-  const parser = new PDFParse({ data: new Uint8Array(buffer) });
-  let timer: NodeJS.Timeout | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new PdfTooLargeError(`took over ${PDF_PARSE_TIMEOUT_MS} ms`)), PDF_PARSE_TIMEOUT_MS);
-    timer.unref?.();
-  });
-  try {
-    const read = async () => {
-      const { total } = await parser.getInfo();
-      const partial = pagesToRead(total);
-      return parser.getText(partial ? { partial } : {});
-    };
-    const result = await Promise.race([read(), timeout]);
-    // pdf-parse appends page separators like "-- 1 of 2 --"; drop them.
-    const text = (result.text || '').replace(/^-- \d+ of \d+ --$/gm, '').trim();
-    if (text.replace(/\s+/g, '').length < MIN_TEXT_CHARS) {
-      throw new PdfNoTextError();
-    }
-    return text;
-  } finally {
-    clearTimeout(timer);
-    await parser.destroy();
+  const raw = await readPdfTextInWorker(buffer);
+  // pdf-parse appends page separators like "-- 1 of 2 --"; drop them.
+  const text = raw.replace(/^-- \d+ of \d+ --$/gm, '').trim();
+  if (text.replace(/\s+/g, '').length < MIN_TEXT_CHARS) {
+    throw new PdfNoTextError();
   }
+  return text;
 }
 
 // ---------------------------------------------------------------------------

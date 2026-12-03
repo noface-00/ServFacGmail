@@ -54,7 +54,7 @@ export class AccountsService {
 
     const gmail = google.gmail({ version: 'v1', auth: oauth2Client });
     const profile = await gmail.users.getProfile({ userId: 'me' });
-    const email = profile.data.emailAddress;
+    const email = profile.data.emailAddress?.toLowerCase();
     if (!email) {
       throw new Error('Could not determine the Gmail account email from the OAuth profile');
     }
@@ -101,14 +101,18 @@ export class AccountsService {
   }
 
   public async deleteAccount(email: string): Promise<void> {
+    email = email.trim().toLowerCase();
     try {
       await prisma.gmailAccount.delete({ where: { email } });
-    } catch {
-      throw new AccountNotFoundError(email);
+    } catch (error: any) {
+      // P2025 = record not found; anything else (DB down, timeout) must surface as a 500.
+      if (error?.code === 'P2025') throw new AccountNotFoundError(email);
+      throw error;
     }
   }
 
   public async getAuthorizedClient(email: string): Promise<Auth.OAuth2Client> {
+    email = email.trim().toLowerCase(); // Google stores addresses lowercase
     const account = await prisma.gmailAccount.findUnique({ where: { email } });
     if (!account) {
       throw new AccountNotFoundError(email);

@@ -158,6 +158,17 @@ describe('ScannerController Integration Tests', () => {
       expect(mockScan).not.toHaveBeenCalled();
     });
 
+    test('passes accountEmail to the scanner in lowercase (cache rows key on the stored email)', async () => {
+      mockScan.mockResolvedValue({ facturas: [], fallidas: [], truncated: false });
+      const response = await request(app)
+        .post('/scan')
+        .set('x-api-key', 'test-api-key')
+        .send({ accountEmail: 'Compras@Empresa.com', supplierEmails: ['s@test.com'], sinceDate: '2026-06-01' });
+
+      expect(response.status).toBe(200);
+      expect(mockScan).toHaveBeenCalledWith(expect.objectContaining({ accountEmail: 'compras@empresa.com' }));
+    });
+
     test('should fallback to default env supplierEmails split when omitted in body', async () => {
       mockScan.mockResolvedValue({ facturas: [], fallidas: [], truncated: false });
       const response = await request(app)
@@ -469,6 +480,22 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         targetPdfFilename: undefined,
       });
+    });
+
+    test('encodes non-Latin-1 filenames and quotes in Content-Disposition', async () => {
+      mockDownloadInvoicePDF.mockResolvedValue({
+        filename: '发票 "A".pdf',
+        mimeType: 'application/pdf',
+        buffer: Buffer.from('pdf-data'),
+      });
+
+      const response = await request(app)
+        .get('/download-pdf')
+        .set('x-api-key', 'test-api-key')
+        .query({ messageId: 'msg-123', attachmentId: 'att-555', accountEmail: 'compras@empresa.com' });
+
+      expect(response.status).toBe(200);
+      expect(response.headers['content-disposition']).toContain("filename*=UTF-8''%E5%8F%91%E7%A5%A8");
     });
 
     test('should return 200 and file buffer when download is successful (POST with body)', async () => {

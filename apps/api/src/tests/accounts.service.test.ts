@@ -164,9 +164,20 @@ describe('AccountsService', () => {
   });
 
   describe('deleteAccount', () => {
-    test('throws AccountNotFoundError when Prisma cannot find the row', async () => {
-      mockedPrisma.gmailAccount.delete.mockRejectedValue(new Error('Record to delete does not exist.'));
+    test('throws AccountNotFoundError when Prisma cannot find the row (P2025)', async () => {
+      mockedPrisma.gmailAccount.delete.mockRejectedValue(Object.assign(new Error('Record to delete does not exist.'), { code: 'P2025' }));
       await expect(accountsService.deleteAccount('missing@empresa.com')).rejects.toThrow(AccountNotFoundError);
+    });
+
+    test('rethrows other database errors instead of reporting a missing account', async () => {
+      mockedPrisma.gmailAccount.delete.mockRejectedValue(new Error('Connection refused'));
+      await expect(accountsService.deleteAccount('a@empresa.com')).rejects.toThrow('Connection refused');
+    });
+
+    test('normalizes the email before deleting', async () => {
+      mockedPrisma.gmailAccount.delete.mockResolvedValue({});
+      await accountsService.deleteAccount(' Compras@Empresa.com ');
+      expect(mockedPrisma.gmailAccount.delete).toHaveBeenCalledWith({ where: { email: 'compras@empresa.com' } });
     });
 
     test('resolves when the account is deleted successfully', async () => {
@@ -181,6 +192,12 @@ describe('AccountsService', () => {
       await expect(accountsService.getAuthorizedClient('missing@empresa.com')).rejects.toThrow(
         AccountNotFoundError,
       );
+    });
+
+    test('looks the account up in lowercase', async () => {
+      mockedPrisma.gmailAccount.findUnique.mockResolvedValue(null);
+      await expect(accountsService.getAuthorizedClient('Compras@Empresa.com')).rejects.toThrow(AccountNotFoundError);
+      expect(mockedPrisma.gmailAccount.findUnique).toHaveBeenCalledWith({ where: { email: 'compras@empresa.com' } });
     });
 
     test('decrypts stored credentials and wires them into the OAuth2 client', async () => {

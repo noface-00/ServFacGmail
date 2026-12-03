@@ -114,6 +114,55 @@ describe('ScannerService', () => {
   }
 
   describe('XML Parsing', () => {
+    describe('credit notes', () => {
+      const cases: [string, string][] = [
+        ['UBL CreditNote', `
+          <CreditNote xmlns:cac="urn:cac" xmlns:cbc="urn:cbc">
+            <cbc:ID>FC01-12</cbc:ID>
+            <cac:AccountingSupplierParty><cac:Party>
+              <cac:PartyIdentification><cbc:ID>20123456789</cbc:ID></cac:PartyIdentification>
+              <cac:PartyLegalEntity><cbc:RegistrationName>UBL Supplier</cbc:RegistrationName></cac:PartyLegalEntity>
+            </cac:Party></cac:AccountingSupplierParty>
+            <cac:LegalMonetaryTotal><cbc:PayableAmount>100.00</cbc:PayableAmount></cac:LegalMonetaryTotal>
+            <cac:CreditNoteLine>
+              <cbc:CreditedQuantity>2</cbc:CreditedQuantity>
+              <cac:Item><cbc:Description>Devolución</cbc:Description></cac:Item>
+              <cac:Price><cbc:PriceAmount>50.00</cbc:PriceAmount></cac:Price>
+            </cac:CreditNoteLine>
+          </CreditNote>`],
+        ['SRI notaCredito', `
+          <notaCredito id="comprobante">
+            <infoTributaria><ruc>1790012345001</ruc><razonSocial>Proveedor SA</razonSocial>
+              <estab>001</estab><ptoEmi>001</ptoEmi><secuencial>000000045</secuencial></infoTributaria>
+            <infoNotaCredito><fechaEmision>02/12/2026</fechaEmision>
+              <totalSinImpuestos>89.29</totalSinImpuestos><valorModificacion>100.00</valorModificacion></infoNotaCredito>
+          </notaCredito>`],
+        ['DTE tipo 61', `
+          <DTE><Documento><Encabezado>
+            <IdDoc><TipoDTE>61</TipoDTE><Folio>77</Folio></IdDoc>
+            <Emisor><RUTEmisor>76123456-7</RUTEmisor><RznSoc>Distribuidora SpA</RznSoc></Emisor>
+            <Totales><MntTotal>100</MntTotal></Totales>
+          </Encabezado></Documento></DTE>`],
+        ['CFDI Egreso', `
+          <cfdi:Comprobante TipoDeComprobante="E" Total="100.00" xmlns:cfdi="http://www.sat.gob.mx/cfd/4">
+            <cfdi:Emisor Rfc="ABC123456T1" Nombre="CFDI Emisor"/>
+          </cfdi:Comprobante>`],
+      ];
+
+      test.each(cases)('marks %s as notaCredito with its total', async (_name, xml) => {
+        setupGmailAttachmentMock('nc.xml', 'text/xml', Buffer.from(xml));
+        const { facturas } = await scannerService.scan(defaultScanRequest);
+        expect(facturas).toHaveLength(1);
+        expect(facturas[0]).toMatchObject({ tipoDocumento: 'notaCredito', total: 100 });
+      });
+
+      test('reads UBL credit note lines', async () => {
+        setupGmailAttachmentMock('nc.xml', 'text/xml', Buffer.from(cases[0][1]));
+        const { facturas } = await scannerService.scan(defaultScanRequest);
+        expect(facturas[0].items).toEqual([{ nombre: 'Devolución', cantidad: 2, precioUnitario: 50, total: 100 }]);
+      });
+    });
+
     test('should parse Chile (DTE) XML structure correctly', async () => {
       const xmlChile = `
         <DTE>
@@ -143,6 +192,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '76123456-7',
@@ -197,6 +247,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '20123456789',
@@ -232,6 +283,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: 'ABC123456T1',
@@ -278,6 +330,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '1791234567001',
@@ -331,6 +384,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '1791234567001',
@@ -366,6 +420,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '12345',
@@ -409,6 +464,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-123',
         attachmentId: 'att-555',
         supplierRuc: '76123456-7',
@@ -571,6 +627,7 @@ describe('ScannerService', () => {
       expect(result).toHaveLength(1);
       expect(result[0]).toEqual({
         origen: 'xml',
+        tipoDocumento: 'factura',
         messageId: 'msg-prioritize',
         attachmentId: 'att-xml',
         supplierRuc: '1791234567001',
@@ -1475,7 +1532,8 @@ describe('ScannerService', () => {
 
       const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
 
-      expect(result.fallidas).toEqual([{ messageId: 'msg-123', filename: 'dte.xml', error: 'Backend Error' }]);
+      expect(result.fallidas).toEqual([{ messageId: 'msg-123', filename: 'dte.xml', error: 'Gmail download failed: Backend Error' }]);
+      expect(result.resumen.fallidasPorTipo).toEqual({ gmail: 1 });
       expect(cache.saveMany).not.toHaveBeenCalled();
     });
 

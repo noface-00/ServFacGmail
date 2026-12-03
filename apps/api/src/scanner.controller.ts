@@ -1,15 +1,39 @@
 import { Request, Response } from 'express';
-import { ScannerService, ScanRequest, ScanSentRequest } from './scanner.service.js';
+import { ScannerService, ScanRequest, ScanSentRequest, ScanResult } from './scanner.service.js';
 import { AccountsService, AccountNotFoundError } from './accounts.service.js';
 import { InvoiceCacheService } from './invoice-cache.service.js';
 import { GmailReauthRequiredError } from './gmail.util.js';
 
-/** 409 when Google revoked or expired the account's refresh token: it must be connected again. */
-function sendReauthRequired(res: Response, error: GmailReauthRequiredError): void {
-  res.status(409).json({
-    userMessage: 'La autorización de Gmail expiró o fue revocada. Vuelva a conectar la cuenta mediante /auth/google/login.',
-    technicalError: error.message,
-  });
+/** Maps the account/auth errors every handler shares to 404/409, anything else to 500. */
+function sendError(res: Response, error: any, userMessage: string, logLabel: string): void {
+  if (error instanceof AccountNotFoundError) {
+    res.status(404).json({
+      userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
+      technicalError: error.message,
+    });
+    return;
+  }
+  if (error instanceof GmailReauthRequiredError) {
+    // Google revoked or expired the refresh token: the account must be connected again.
+    res.status(409).json({
+      userMessage: 'La autorización de Gmail expiró o fue revocada. Vuelva a conectar la cuenta mediante /auth/google/login.',
+      technicalError: error.message,
+    });
+    return;
+  }
+  console.error(`${logLabel}:`, error);
+  res.status(500).json({ userMessage, technicalError: error.message || String(error) });
+}
+
+interface ScanHandlerConfig {
+  field: 'supplierEmails' | 'clientEmails';
+  envVar: string;
+  /** Spanish noun for the error messages ("proveedores" / "clientes"). */
+  who: string;
+  /** Log label ("scan" / "sent scan"). */
+  label: string;
+  errorMessage: string;
+  run: (request: ScanRequest & ScanSentRequest) => Promise<ScanResult>;
 }
 
 export class ScannerController {
@@ -21,173 +45,88 @@ export class ScannerController {
     this.accountsService = new AccountsService();
   }
 
-  public scan = async (req: Request, res: Response): Promise<void> => {
-    try {
-      let { accountEmail, supplierEmails, sinceDate, q } = req.body;
+  private makeScanHandler(config: ScanHandlerConfig) {
+    const { field, envVar, who, label } = config;
+    return async (req: Request, res: Response): Promise<void> => {
+      try {
+        const { sinceDate, q } = req.body;
+        // Lowercase once: the cache rows reference GmailAccount.email, which is stored lowercase.
+        const accountEmail = req.body.accountEmail?.trim().toLowerCase();
+        let emails = req.body[field];
 
-      // Basic validation
-      if (!accountEmail) {
-        res.status(400).json({
-          userMessage: 'Cuenta de Gmail no especificada.',
-          technicalError: 'Missing required parameter: accountEmail',
-        });
-        return;
-      }
-
-      if (!q) {
-        if (!sinceDate) {
+        if (!accountEmail) {
           res.status(400).json({
-            userMessage: 'Fecha de inicio (sinceDate) no proporcionada.',
-            technicalError: 'Missing required parameter: sinceDate is mandatory',
+            userMessage: 'Cuenta de Gmail no especificada.',
+            technicalError: 'Missing required parameter: accountEmail',
           });
           return;
         }
 
-        if (!supplierEmails) {
-          const envEmails = process.env.SUPPLIER_EMAILS;
-          if (envEmails) {
-            supplierEmails = envEmails.split(',').map(email => email.trim());
-          } else {
+        if (!q) {
+          if (!sinceDate) {
             res.status(400).json({
-              userMessage: 'Lista de correos de proveedores no proporcionada.',
-              technicalError: 'Missing parameter: supplierEmails must be provided in the body or configured in the environment variable SUPPLIER_EMAILS',
+              userMessage: 'Fecha de inicio (sinceDate) no proporcionada.',
+              technicalError: 'Missing required parameter: sinceDate is mandatory',
             });
             return;
           }
-        } else if (!Array.isArray(supplierEmails)) {
-          res.status(400).json({
-            userMessage: 'Lista de correos de proveedores no válida.',
-            technicalError: 'Invalid parameter: supplierEmails must be an array of strings',
-          });
-          return;
-        }
-      }
 
-      const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
-
-      const scanRequest: ScanRequest = {
-        authClient,
-        supplierEmails,
-        sinceDate,
-        q,
-        accountEmail,
-      };
-
-      console.log(`Starting scan${q ? ` with query "${q}"` : ` for ${supplierEmails?.length || 0} suppliers`}...`);
-      const { facturas, fallidas, truncated, cached, resumen } = await this.scannerService.scan(scanRequest);
-      console.log(`Scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
-
-      res.status(200).json({
-        facturas,
-        count: facturas.length,
-        fallidas,
-        truncated,
-        cached,
-        resumen,
-      });
-    } catch (error: any) {
-      if (error instanceof AccountNotFoundError) {
-        res.status(404).json({
-          userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
-          technicalError: error.message,
-        });
-        return;
-      }
-      if (error instanceof GmailReauthRequiredError) {
-        sendReauthRequired(res, error);
-        return;
-      }
-      console.error('Scan execution error:', error);
-      res.status(500).json({
-        userMessage: 'Ocurrió un error al escanear la bandeja de entrada. Por favor, intente de nuevo más tarde.',
-        technicalError: error.message || String(error),
-      });
-    }
-  };
-
-  public scanSent = async (req: Request, res: Response): Promise<void> => {
-    try {
-      let { accountEmail, clientEmails, sinceDate, q } = req.body;
-
-      // Basic validation
-      if (!accountEmail) {
-        res.status(400).json({
-          userMessage: 'Cuenta de Gmail no especificada.',
-          technicalError: 'Missing required parameter: accountEmail',
-        });
-        return;
-      }
-
-      if (!q) {
-        if (!sinceDate) {
-          res.status(400).json({
-            userMessage: 'Fecha de inicio (sinceDate) no proporcionada.',
-            technicalError: 'Missing required parameter: sinceDate is mandatory',
-          });
-          return;
-        }
-
-        if (!clientEmails) {
-          const envEmails = process.env.CLIENT_EMAILS;
-          if (envEmails) {
-            clientEmails = envEmails.split(',').map(email => email.trim());
-          } else {
+          if (!emails) {
+            const envEmails = process.env[envVar];
+            if (envEmails) {
+              emails = envEmails.split(',').map((email) => email.trim());
+            } else {
+              res.status(400).json({
+                userMessage: `Lista de correos de ${who} no proporcionada.`,
+                technicalError: `Missing parameter: ${field} must be provided in the body or configured in the environment variable ${envVar}`,
+              });
+              return;
+            }
+          } else if (!Array.isArray(emails)) {
             res.status(400).json({
-              userMessage: 'Lista de correos de clientes no proporcionada.',
-              technicalError: 'Missing parameter: clientEmails must be provided in the body or configured in the environment variable CLIENT_EMAILS',
+              userMessage: `Lista de correos de ${who} no válida.`,
+              technicalError: `Invalid parameter: ${field} must be an array of strings`,
             });
             return;
           }
-        } else if (!Array.isArray(clientEmails)) {
-          res.status(400).json({
-            userMessage: 'Lista de correos de clientes no válida.',
-            technicalError: 'Invalid parameter: clientEmails must be an array of strings',
-          });
-          return;
         }
+
+        const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
+
+        console.log(`Starting ${label.toLowerCase()}${q ? ` with query "${q}"` : ` for ${emails?.length || 0} ${who}`}...`);
+        const { facturas, fallidas, truncated, cached, resumen } = await config.run({
+          authClient,
+          [field]: emails,
+          sinceDate,
+          q,
+          accountEmail,
+        } as ScanRequest & ScanSentRequest);
+        console.log(`${label} completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
+
+        res.status(200).json({ facturas, count: facturas.length, fallidas, truncated, cached, resumen });
+      } catch (error: any) {
+        sendError(res, error, config.errorMessage, `${label} execution error`);
       }
+    };
+  }
 
-      const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
+  public scan = this.makeScanHandler({
+    field: 'supplierEmails',
+    envVar: 'SUPPLIER_EMAILS',
+    who: 'proveedores',
+    label: 'Scan',
+    errorMessage: 'Ocurrió un error al escanear la bandeja de entrada. Por favor, intente de nuevo más tarde.',
+    run: (request) => this.scannerService.scan(request),
+  });
 
-      const scanSentRequest: ScanSentRequest = {
-        authClient,
-        clientEmails,
-        sinceDate,
-        q,
-        accountEmail,
-      };
-
-      console.log(`Starting sent scan${q ? ` with query "${q}"` : ` for ${clientEmails?.length || 0} clients`}...`);
-      const { facturas, fallidas, truncated, cached, resumen } = await this.scannerService.scanSent(scanSentRequest);
-      console.log(`Sent scan completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
-
-      res.status(200).json({
-        facturas,
-        count: facturas.length,
-        fallidas,
-        truncated,
-        cached,
-        resumen,
-      });
-    } catch (error: any) {
-      if (error instanceof AccountNotFoundError) {
-        res.status(404).json({
-          userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
-          technicalError: error.message,
-        });
-        return;
-      }
-      if (error instanceof GmailReauthRequiredError) {
-        sendReauthRequired(res, error);
-        return;
-      }
-      console.error('Scan sent execution error:', error);
-      res.status(500).json({
-        userMessage: 'Ocurrió un error al escanear los correos enviados. Por favor, intente de nuevo más tarde.',
-        technicalError: error.message || String(error),
-      });
-    }
-  };
+  public scanSent = this.makeScanHandler({
+    field: 'clientEmails',
+    envVar: 'CLIENT_EMAILS',
+    who: 'clientes',
+    label: 'Sent scan',
+    errorMessage: 'Ocurrió un error al escanear los correos enviados. Por favor, intente de nuevo más tarde.',
+    run: (request) => this.scannerService.scanSent(request),
+  });
 
   public downloadPDF = async (req: Request, res: Response): Promise<void> => {
     try {
@@ -222,26 +161,11 @@ export class ScannerController {
 
       console.log(`Successfully retrieved PDF attachment: ${result.filename}`);
 
+      res.attachment(result.filename); // RFC 5987: survives non-Latin-1 names and quotes
       res.setHeader('Content-Type', result.mimeType);
-      res.setHeader('Content-Disposition', `attachment; filename="${result.filename}"`);
       res.status(200).send(result.buffer);
     } catch (error: any) {
-      if (error instanceof AccountNotFoundError) {
-        res.status(404).json({
-          userMessage: 'La cuenta de Gmail solicitada no está conectada. Conéctela primero mediante /auth/google/login.',
-          technicalError: error.message,
-        });
-        return;
-      }
-      if (error instanceof GmailReauthRequiredError) {
-        sendReauthRequired(res, error);
-        return;
-      }
-      console.error('Download PDF execution error:', error);
-      res.status(500).json({
-        userMessage: 'Ocurrió un error al intentar descargar el archivo PDF.',
-        technicalError: error.message || String(error),
-      });
+      sendError(res, error, 'Ocurrió un error al intentar descargar el archivo PDF.', 'Download PDF execution error');
     }
   };
 }
