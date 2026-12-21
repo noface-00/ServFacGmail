@@ -294,11 +294,13 @@ describe('pdf-invoice.parser', () => {
   });
 
   describe('extractPdfText', () => {
+    // The first worker loads pdf.js from a cold disk/compile cache (fresh install, CI), which can
+    // take longer than Jest's default 5 s; the later tests reuse the warm cache.
     it('extracts the text layer of a real PDF', async () => {
       const text = await extractPdfText(makePdf(['ACME Widgets LLC', 'Invoice No: INV-1', 'Total: $1,234.56']));
       expect(text).toBe('ACME Widgets LLC\nInvoice No: INV-1\nTotal: $1,234.56');
       expect(parseInvoiceText(text)).toMatchObject({ numeroFactura: 'INV-1', total: 1234.56 });
-    });
+    }, 30_000);
 
     it('throws PdfNoTextError for a PDF without text (scanned)', async () => {
       await expect(extractPdfText(makePdf([]))).rejects.toBeInstanceOf(PdfNoTextError);

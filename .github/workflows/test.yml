@@ -1,0 +1,32 @@
+name: Tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  api:
+    runs-on: ubuntu-latest
+    env:
+      # prisma generate (postinstall) and the build read it; tests never connect to a database.
+      DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+    steps:
+      - uses: actions/checkout@v4
+
+      # Uses the pnpm version pinned in package.json (packageManager).
+      - uses: pnpm/action-setup@v4
+
+      # Same Node major as the Dockerfile.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile --filter @servfac/api
+
+      - name: Build (tsc)
+        run: pnpm --filter @servfac/api run build
+
+      - name: Test
+        run: pnpm --filter @servfac/api test
