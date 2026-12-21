@@ -13,6 +13,8 @@ describe('public pages', () => {
     expect(response.status).toBe(200);
     expect(response.headers['content-type']).toMatch(/text\/html/);
     expect(response.text).toContain(expected);
+    // Rate limited per IP like the rest of the API (globalLimiter's draft-7 header).
+    expect(response.headers['ratelimit']).toBeDefined();
   });
 
   test('the home page links to the privacy policy and the terms', async () => {

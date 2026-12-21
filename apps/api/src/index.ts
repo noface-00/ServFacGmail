@@ -31,9 +31,6 @@ app.set('trust proxy', /^\d+$/.test(trustProxy) ? parseInt(trustProxy, 10) : tru
 // Middleware
 app.use(helmet());
 
-// Public pages Google requires for the OAuth consent screen: home (/), /privacidad and /terminos.
-app.use(express.static(path.join(__dirname, '../public'), { extensions: ['html'] }));
-
 // This service is called server-to-server; no browser origin is allowed unless CORS_ORIGINS lists it.
 const corsOrigins = (process.env.CORS_ORIGINS || '')
   .split(',')
@@ -43,6 +40,10 @@ app.use(cors({ origin: corsOrigins.length > 0 ? corsOrigins : false }));
 
 // Runs before body parsing so oversized/abusive requests are throttled before being parsed.
 app.use(globalLimiter);
+
+// Public pages Google requires for the OAuth consent screen: home (/), /privacidad and /terminos.
+// Served after globalLimiter so they are rate limited per IP too.
+app.use(express.static(path.join(__dirname, '../public'), { extensions: ['html'] }));
 
 // Requests are a few KB; parsing runs before auth, so keep the limit small.
 app.use(express.json({ limit: '100kb' }));
