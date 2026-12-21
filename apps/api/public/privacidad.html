@@ -29,7 +29,7 @@
     <ul>
       <li><strong>Tu dirección de Gmail</strong>, para identificar la cuenta conectada.</li>
       <li><strong>Los tokens de acceso de Google</strong> que permiten leer la cuenta. Se guardan cifrados (AES-256-GCM).</li>
-      <li><strong>Los correos que coinciden con la búsqueda de facturas</strong>: de ellos solo se leen las direcciones de remitente y destinatario y los adjuntos XML, PDF o ZIP. El texto del cuerpo de los correos no se lee.</li>
+      <li><strong>Los correos que coinciden con la búsqueda de facturas</strong>: de ellos solo se usan las direcciones de remitente y destinatario y los adjuntos XML, PDF o ZIP. Gmail entrega el mensaje con el resto de sus cabeceras (como el asunto) y el texto del cuerpo, pero esos datos no se usan ni se guardan.</li>
       <li><strong>Los datos extraídos de cada factura</strong>: emisor y su identificación tributaria (RUC/RUT/RFC), número, fecha, subtotal, impuestos, total, moneda, líneas de detalle, nombre del archivo e identificadores del mensaje y del adjunto en Gmail.</li>
       <li><strong>Registros de acceso</strong> a la API: qué sistema llamó, a qué operación, sobre qué cuenta, el resultado y la dirección IP de origen.</li>
     </ul>
