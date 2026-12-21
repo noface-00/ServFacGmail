@@ -10,6 +10,7 @@ import { ApiKeysController } from './api-keys.controller.js';
 import { requireApiKey, requireAdmin, enforceAccountScope } from './auth.middleware.js';
 import { auditAccess } from './audit.middleware.js';
 import { globalLimiter, scanLimiter } from './rate-limit.js';
+import { correlationId, prefixConsoleWithCorrelationId } from './correlation.js';
 import { scheduleAuditRetention } from './audit-retention.js';
 import {
   validate,
@@ -47,6 +48,10 @@ app.use(globalLimiter);
 // Requests are a few KB; parsing runs before auth, so keep the limit small.
 app.use(express.json({ limit: '100kb' }));
 app.use(express.urlencoded({ limit: '100kb', extended: true }));
+
+// x-correlation-id: taken from the caller or generated, echoed back and prefixed to every log line.
+prefixConsoleWithCorrelationId();
+app.use(correlationId);
 
 // Controller instantiation
 const scannerController = new ScannerController();

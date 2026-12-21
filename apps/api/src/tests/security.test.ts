@@ -1,5 +1,6 @@
 import request from 'supertest';
 import app from '../index.js';
+import { getCorrelationId } from '../correlation.js';
 
 const mockScan = jest.fn();
 const mockGetAuthorizedClient = jest.fn();
@@ -280,6 +281,37 @@ describe('Authentication and security hardening', () => {
       await scan(undefined, { accountEmail: 'a@empresa.com' });
       await new Promise((resolve) => setImmediate(resolve));
       expect(mockAuditCreate).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('correlation id', () => {
+    const body = { accountEmail: 'a@empresa.com', sinceDate: '2026-06-01', supplierEmails: ['p@x.com'] };
+    const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+    test('echoes the caller id, keeps it through the scan and stores it in the audit log', async () => {
+      let idDuringScan: string | undefined;
+      mockScan.mockImplementation(async () => {
+        idDuringScan = getCorrelationId();
+        return { facturas: [], fallidas: [], truncated: false };
+      });
+
+      const response = await scan('master-key', body).set('x-correlation-id', 'carmora-123');
+      await new Promise((resolve) => setImmediate(resolve));
+
+      expect(response.status).toBe(200);
+      expect(response.headers['x-correlation-id']).toBe('carmora-123');
+      expect(idDuringScan).toBe('carmora-123');
+      expect(mockAuditCreate.mock.calls[0][0].data.correlationId).toBe('carmora-123');
+    });
+
+    test('generates one when the header is missing', async () => {
+      const response = await scan('master-key', body);
+      expect(response.headers['x-correlation-id']).toMatch(uuid);
+    });
+
+    test('replaces an id that is not safe to log', async () => {
+      const response = await scan('master-key', body).set('x-correlation-id', 'bad id\twith spaces');
+      expect(response.headers['x-correlation-id']).toMatch(uuid);
     });
   });
 

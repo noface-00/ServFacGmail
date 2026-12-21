@@ -37,6 +37,7 @@ model AuditLog {
   accountEmail String?
   statusCode   Int
   ip           String?
+  correlationId String?
   createdAt    DateTime @default(now())
   apiKey       ApiKey?  @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
 

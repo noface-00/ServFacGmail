@@ -3,7 +3,7 @@ import { prisma } from './prisma.js';
 
 /**
  * Records who called which endpoint and the outcome. Deliberately stores no request body, token,
- * API key or email content — only the key id, route, target account, status and IP.
+ * API key or email content — only the key id, route, target account, status, IP and correlation id.
  * Register it after authentication and before the route handlers; the row is written on `finish`.
  */
 export const auditAccess = (req: Request, res: Response, next: NextFunction): void => {
@@ -22,6 +22,7 @@ export const auditAccess = (req: Request, res: Response, next: NextFunction): vo
           accountEmail,
           statusCode: res.statusCode,
           ip: req.ip ?? null,
+          correlationId: req.correlationId ?? null,
         },
       })
       .catch((err: unknown) => console.error('Failed to write audit log:', err));

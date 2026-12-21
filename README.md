@@ -154,7 +154,8 @@ Medidas adicionales:
 * **CORS**: cerrado por defecto; se habilitan orígenes con `CORS_ORIGINS`.
 * **Rate limiting**: por IP a nivel global (`RATE_LIMIT_GLOBAL`) y por API key en `/scan`, `/scan-sent` y `/download-pdf` (`RATE_LIMIT_SCAN`). Responde `429`. Requiere `TRUST_PROXY` correcto detrás de un proxy.
 * **Validación de entrada** (zod): emails, fechas y `q` malformados responden `400`.
-* **Auditoría**: cada petición autenticada se registra en la tabla `AuditLog` (clave, ruta, cuenta, estado e IP). Nunca se guardan cuerpos, tokens ni claves.
+* **Auditoría**: cada petición autenticada se registra en la tabla `AuditLog` (clave, ruta, cuenta, estado, IP y `correlationId`). Nunca se guardan cuerpos, tokens ni claves.
+* **Correlation ID**: envía `x-correlation-id: <id>` (letras, números y `._:-`, hasta 128 caracteres) para seguir una petición entre servicios. Si no llega o no es válido, el servicio genera un UUID. El id se devuelve en el encabezado `x-correlation-id` de la respuesta, va al inicio de cada línea de log de esa petición (`[id] …`) y se guarda en `AuditLog`.
 
 `GET /auth/google/callback` es la excepción: lo invoca el navegador del usuario final tras redirigir desde Google, por lo que se protege mediante el parámetro `state` firmado por el propio servicio en vez de la API key.
 
