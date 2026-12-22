@@ -9,6 +9,7 @@ import {
   parseInvoiceText,
   PdfNoTextError,
   PdfTooLargeError,
+  UnsupportedDocumentError,
 } from '../pdf-invoice.parser.js';
 
 /** Builds a minimal one-page PDF with one text line per entry (Helvetica, WinAnsi). */
@@ -277,6 +278,55 @@ describe('pdf-invoice.parser', () => {
     it('does not take "Total incl. VAT" as the tax amount', () => {
       const d = parseInvoiceText('Foo Ltd\nInvoice No: 77\nNet amount: 100.00\nVAT 20%: 20.00\nTotal incl. VAT: 120.00');
       expect(d).toMatchObject({ subtotal: 100, iva: 20, total: 120 });
+    });
+  });
+
+  describe('supplier name', () => {
+    const invoice = (...lines: string[]) => parseInvoiceText(['INVOICE', 'Invoice Number:', 'INV-7', ...lines, 'Grand Total', '50.00', 'Invoice No: INV-7'].join('\n'));
+
+    it.each([
+      ['Beneficiary Account Number: 1234567890'],
+      ['Beneficiary Bank: Some Bank'],
+      ['Beneficiary Bank: Some Bank PLC'],
+      ['Beneficiary Bank Name: Some Bank'],
+      ['Beneficiary Address: 1 Main St'],
+      ['Beneficiary IBAN: DE00 1234'],
+      ['Beneficiary:', 'Account Number: 1234567890'],
+    ])('is not taken from bank details (%s)', (...lines) => {
+      const d = invoice(...lines);
+      expect(d.supplierName).toBeUndefined();
+      expect(hasMinimumInvoiceFields(d)).toBe(true);
+    });
+
+    it.each([
+      [['Beneficiary: ACME LLC'], 'ACME LLC'],
+      [['Beneficiary Name: ACME LLC'], 'ACME LLC'],
+      [['Beneficiary Account Number: 123456', 'Seller: ACME'], 'ACME'],
+      [['Supplier: Bank Street Tools'], 'Bank Street Tools'],
+      [['Seller: Account Solutions'], 'Account Solutions'],
+    ])('still reads %j', (lines, name) => {
+      expect(invoice(...lines).supplierName).toBe(name);
+    });
+  });
+
+  describe('documents that are not invoices', () => {
+    const body = 'ACME LLC\nSubtotal: 50.00\nGrand Total: 50.00';
+
+    it.each([
+      ['PROFORMA INVOICE'], ['Proforma Invoice'], ['PRO-FORMA INVOICE'], ['PRO FORMA'], ['Factura proforma'],
+      ['Proforma Invoice No. PF-12'], ['Order Confirmation'], ['Order Confirmation No. OC-123'], ['PROFORMA INVOICE\nInvoice No: PF-12'],
+    ])('rejects a document titled %j', (title) => {
+      expect(() => parseInvoiceText(`${title}\n${body}`)).toThrow(UnsupportedDocumentError);
+    });
+
+    it.each([
+      ['INVOICE\nInvoice No: 99\nProforma Invoice No: PF-12'],
+      ['Invoice No: 99\nProforma Invoice No: PF-12'],
+      ['COMMERCIAL INVOICE\nInvoice No: 99\nOrder Confirmation\n123'],
+      ['Invoice No: 99\nOrder Confirmation\n123'],
+      ['Invoice No: 99\nAs agreed in the proforma invoice of May'],
+    ])('keeps an invoice that only mentions one (%j)', (text) => {
+      expect(parseInvoiceText(`${text}\n${body}`)).toMatchObject({ numeroFactura: '99', total: 50 });
     });
   });
 

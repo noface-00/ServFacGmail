@@ -1749,6 +1749,15 @@ describe('ScannerService', () => {
       expect(dedupeInvoices([a, { ...a }]).unique).toHaveLength(2);
     });
 
+    test('dedupeInvoices matches PDFs without a tax id by sender, number and total', () => {
+      const a = { origen: 'pdf' as const, senderEmail: 's@x.com', numeroFactura: 'CD-1', total: 5 };
+      expect(dedupeInvoices([a, { ...a, senderEmail: 'S@x.com', numeroFactura: 'cd-1' }])).toEqual({ unique: [a], duplicados: 1 });
+      const others = [{ ...a, senderEmail: 'other@x.com' }, { ...a, total: 6 }, { ...a, numeroFactura: 'CD-2' }, { ...a, supplierRuc: '12345' }, { ...a, supplierName: 'Other' }];
+      expect(dedupeInvoices([a, ...others]).unique).toHaveLength(6);
+      const noTotal = { ...a, total: undefined };
+      expect(dedupeInvoices([noTotal, { ...noTotal }]).unique).toHaveLength(2);
+    });
+
     test('normalizeDate turns XML dates into YYYY-MM-DD', () => {
       expect(normalizeDate('2026-06-20T10:15:00')).toBe('2026-06-20');
       expect(normalizeDate('20/06/2026')).toBe('2026-06-20');
