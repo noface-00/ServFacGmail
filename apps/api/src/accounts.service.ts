@@ -68,27 +68,18 @@ export class AccountsService {
       );
     }
 
-    // Computed once: `create` is only actually used by Prisma when the account is new, in which
-    // case tokens.refresh_token is guaranteed to be present (checked above). Building it eagerly
-    // here (rather than inline in `create`) avoids calling encrypt(undefined) on a reconnect.
-    const refreshTokenEnc = tokens.refresh_token ? encrypt(tokens.refresh_token) : undefined;
-
-    await prisma.gmailAccount.upsert({
-      where: { email },
-      create: {
-        email,
-        accessTokenEnc: encrypt(tokens.access_token!),
-        refreshTokenEnc: refreshTokenEnc!,
-        accessTokenExpiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : null,
-        scope: tokens.scope,
-      },
-      update: {
-        accessTokenEnc: encrypt(tokens.access_token!),
-        accessTokenExpiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : null,
-        scope: tokens.scope,
-        ...(refreshTokenEnc ? { refreshTokenEnc } : {}),
-      },
-    });
+    const data = {
+      accessTokenEnc: encrypt(tokens.access_token!),
+      accessTokenExpiresAt: tokens.expiry_date ? new Date(tokens.expiry_date) : null,
+      scope: tokens.scope,
+    };
+    if (tokens.refresh_token) {
+      const withRefresh = { ...data, refreshTokenEnc: encrypt(tokens.refresh_token) };
+      await prisma.gmailAccount.upsert({ where: { email }, create: { email, ...withRefresh }, update: withRefresh });
+    } else {
+      // Reconnection without a new refresh token: keep the stored one (upsert would require it).
+      await prisma.gmailAccount.update({ where: { email }, data });
+    }
 
     return email;
   }
@@ -168,17 +159,24 @@ export class AccountsService {
       expiry_date: account.accessTokenExpiresAt?.getTime(),
     });
 
-    oauth2Client.on('tokens', (tokens) => {
-      prisma.gmailAccount
-        .update({
-          where: { email },
+    // Only while the account still has this client's refresh token: a scan that started before a
+    // reconnection must not overwrite the new credentials. Chained, because a rotation changes it.
+    let currentRefreshTokenEnc = account.refreshTokenEnc;
+    let saving: Promise<void> = Promise.resolve();
+    oauth2Client.on('tokens', (emitted) => {
+      const tokens = { ...emitted }; // the library modifies the object after emitting it
+      saving = saving.then(async () => {
+        const refreshTokenEnc = tokens.refresh_token ? encrypt(tokens.refresh_token) : currentRefreshTokenEnc;
+        const { count } = await prisma.gmailAccount.updateMany({
+          where: { email, refreshTokenEnc: currentRefreshTokenEnc },
           data: {
+            refreshTokenEnc,
             ...(tokens.access_token ? { accessTokenEnc: encrypt(tokens.access_token) } : {}),
             ...(tokens.expiry_date ? { accessTokenExpiresAt: new Date(tokens.expiry_date) } : {}),
-            ...(tokens.refresh_token ? { refreshTokenEnc: encrypt(tokens.refresh_token) } : {}),
           },
-        })
-        .catch((err) => console.error(`Failed to persist refreshed token for ${email}:`, err));
+        });
+        if (count > 0) currentRefreshTokenEnc = refreshTokenEnc;
+      }).catch((err) => console.error(`Failed to persist refreshed token for ${email}:`, err));
     });
 
     return oauth2Client;

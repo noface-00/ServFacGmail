@@ -67,6 +67,56 @@ import type { InvoiceCacheService as Cache } from '../invoice-cache.service.js';
     expect(await readKey('both')).toEqual({ accounts: [], revoked: true });
   });
 
+  describe('reconnecting an account', () => {
+    const { google } = require('googleapis');
+    const { decrypt } = require('../crypto.util.js');
+    const { signState } = require('../oauth-state.js');
+    const stored = async () => {
+      const row = await prisma.gmailAccount.findUnique({ where: { email: A } });
+      return [decrypt(row.accessTokenEnc), decrypt(row.refreshTokenEnc)];
+    };
+    /** Google's callback, returning these tokens. */
+    const connect = (tokens: object) => {
+      jest.spyOn(google.auth.OAuth2.prototype, 'getToken').mockImplementation(async () => ({ tokens }));
+      jest.spyOn(google, 'gmail').mockReturnValue({ users: { getProfile: async () => ({ data: { emailAddress: A } }) } } as any);
+      return accounts.handleCallback('code', signState());
+    };
+    /** Emits the events and waits until their writes have really finished. */
+    const emitTokens = async (client: any, ...events: object[]) => {
+      const update = jest.spyOn(prisma.gmailAccount, 'updateMany');
+      const expected = update.mock.calls.length + events.length;
+      for (const event of events) {
+        client.emit('tokens', event);
+        (event as any).refresh_token = 'refresh'; // google-auth-library does this right after emitting
+      }
+      while (update.mock.calls.length < expected) await new Promise((resolve) => setTimeout(resolve, 5));
+      await Promise.all(update.mock.results.map((result) => result.value));
+    };
+    afterEach(() => jest.restoreAllMocks());
+
+    test('keeps the stored refresh token when Google sends only an access token', async () => {
+      await createAccount(A);
+      await connect({ access_token: 'new-access' });
+      expect(await stored()).toEqual(['new-access', 'refresh']);
+    });
+
+    test('a scan started before the reconnection cannot overwrite the new tokens', async () => {
+      await createAccount(A);
+      const oldClient = await accounts.getAuthorizedClient(A);
+      await connect({ access_token: 'new-access', refresh_token: 'new-refresh' });
+      await emitTokens(oldClient, { access_token: 'stale-access', refresh_token: 'stale-refresh' });
+      expect(await stored()).toEqual(['new-access', 'new-refresh']);
+    });
+
+    test('a client keeps saving its refreshes, also after Google rotates the refresh token', async () => {
+      await createAccount(A);
+      const client = await accounts.getAuthorizedClient(A);
+      await emitTokens(client, { access_token: 'a2' }, { access_token: 'a3', refresh_token: 'r2' });
+      await emitTokens(client, { access_token: 'a4', refresh_token: 'r3' });
+      expect(await stored()).toEqual(['a4', 'r3']);
+    });
+  });
+
   test('scanned invoices: cache, download permission, partial messages and cascade delete', async () => {
     await createAccount(A);
     const result = (facturas: object[]) => ({ facturas, fallidas: [], addresses: ['s@x.com'] });
