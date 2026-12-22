@@ -51,7 +51,7 @@ pnpm exec prisma generate                     # regenerate the Prisma Client aft
 - `src/gmail.util.ts` — `withRetry` (backoff + jitter on 429/5xx/403 rate-limit/network resets, honours `Retry-After`, `invalid_grant` → `GmailReauthRequiredError`, which controllers map to `409`), `mapWithConcurrency`, `SCAN_CONCURRENCY`, `positiveIntFromEnv`.
 - `src/invoice-cache.service.ts` — `InvoiceCacheService`, the Prisma implementation of `InvoiceCache` over the `ProcessedMessage` table (`@@id([accountEmail, direction, messageId])`, cascade-deleted with the `GmailAccount`).
 - `src/scan-slots.ts` — `withScanSlot`: at most `MAX_ACTIVE_SCANS` scans per process and `MAX_ACTIVE_SCANS_PER_ACCOUNT` per account (`TooManyScansError` → 429). The controller aborts the scan's `signal` when the client disconnects.
-- `src/lifecycle.ts` — `GET /ready` (config + database, for monitoring; Caddy and Docker keep using `/health`) and the graceful shutdown on SIGTERM/SIGINT.
+- `src/lifecycle.ts` — `GET /ready` (config + database, for monitoring; Docker keeps using `/health`) and the graceful shutdown on SIGTERM/SIGINT.
 - `src/audit-retention.ts` — `purgeOldAuditLogs` / `scheduleAuditRetention` (startup + every 24 h, `AUDIT_RETENTION_DAYS`, default 90); scheduled from `index.ts` only outside `NODE_ENV=test`.
   - `downloadInvoicePDF(...)` — fetches a single attachment by `messageId`/`attachmentId`, transparently unzipping if the target is inside a `.zip` and extracting the requested (or first) PDF.
 - `src/accounts.controller.ts` — `AccountsController`, the OAuth connection flow: `login` (returns Google's consent URL), `callback` (exchanges the code, renders a small HTML result page — this is hit by an end user's browser, not an API caller), `list`, `remove`.
@@ -96,8 +96,6 @@ Tests mock `googleapis` (`google.gmail`, `google.auth.OAuth2`) — no live netwo
 `src/tests/scanner.service.test.ts` is organized by concern: per-country XML parsing, ZIP/XML-vs-PDF prioritization, Gmail query construction, pagination/truncation, error collection into `fallidas`, and `downloadInvoicePDF` (including the ZIP-extraction and XML→PDF attachment-swap edge cases). `jest.config.js` maps `.js`-suffixed imports back to `.ts` for `ts-jest`, since `tsconfig.json` targets `NodeNext` module resolution (imports use `.js` extensions in source even though the files are `.ts`).
 
 ## Deployment
-
-Alternative to Dokploy: `docker-compose.yml` + `Caddyfile` run the app behind Caddy (automatic HTTPS, `{$DOMAIN}` from `.env`). The app has no published ports there; `TRUST_PROXY=1` is set in the compose file since Caddy is the single proxy in front. Database is external (`DATABASE_URL`).
 
 Deployed via a multi-stage `Dockerfile` (builder compiles TypeScript, runner installs only production deps) to Dokploy. Both stages copy `prisma.config.ts` and `prisma/` and run `pnpm install --frozen-lockfile` *before* anything else, because `postinstall: prisma generate` needs the schema present. The container's `CMD` runs `pnpm exec prisma migrate deploy` before `exec node dist/index.js`, since `DATABASE_URL` is a Dokploy runtime env var, not available at build time. See the "Despliegue en Dokploy" section of `README.md` for the full list of required environment variables (`SERVICE_API_KEY` (master key), `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`).
 
