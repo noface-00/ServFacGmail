@@ -17,5 +17,3 @@ apps/api/src/**/*.test.ts
 apps/api/src/tests/
 **/README.md
 CLAUDE.md
-Caddyfile
-docker-compose.yml

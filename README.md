@@ -383,16 +383,16 @@ Las sirve el propio servicio desde `apps/api/public/`, sin `x-api-key`. Son las 
 
 `gmail.readonly` es un **scope restringido**. Para que lo usen cuentas externas en producción, Google exige verificar la app y una evaluación de seguridad anual (CASA) hecha por un laboratorio autorizado. Ese proceso es de pago y tarda semanas. Mientras tanto, la app funciona en modo **Testing**: hasta 100 usuarios de prueba, y los refresh tokens caducan a los 7 días, así que cada cuenta hay que volver a conectarla por semana (el servicio responde `409` cuando eso pasa).
 
-1. **Dominio:** apunta el DNS de tu dominio (`DOMAIN`) al servidor, despliega con Caddy o Dokploy y comprueba que `https://<DOMAIN>/`, `/privacidad` y `/terminos` cargan.
+1. **Dominio:** apunta el DNS de tu dominio al servidor, despliega con Dokploy y comprueba que `https://<tu-dominio>/`, `/privacidad` y `/terminos` cargan.
 2. **Verificar el dominio** en [Google Search Console](https://search.google.com/search-console) con la misma cuenta de Google que administra el proyecto (registro DNS TXT).
 3. **Proyecto y API:** en [Google Cloud Console](https://console.cloud.google.com/) crea un proyecto y habilita la **Gmail API**.
 4. **Google Auth Platform → Branding:**
    * Nombre de la app: `FactMail`. Correo de asistencia y contacto del desarrollador: el de contacto.
-   * Página principal: `https://<DOMAIN>/`. Política de privacidad: `https://<DOMAIN>/privacidad`. Términos: `https://<DOMAIN>/terminos`.
+   * Página principal: `https://<tu-dominio>/`. Política de privacidad: `https://<tu-dominio>/privacidad`. Términos: `https://<tu-dominio>/terminos`.
    * Dominios autorizados: tu dominio raíz (por ejemplo `tu-dominio.com`).
 5. **Audience:** tipo de usuario **External**, estado **Testing**. Añade como *test users* las cuentas de Gmail que vas a conectar.
 6. **Data access:** añade solo `https://www.googleapis.com/auth/gmail.readonly`.
-7. **Clients:** crea un cliente OAuth de tipo **Web application** con el URI de redirección `https://<DOMAIN>/auth/google/callback`. Copia el ID y el secreto a `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET`, y pon el mismo URI en `GOOGLE_REDIRECT_URI`.
+7. **Clients:** crea un cliente OAuth de tipo **Web application** con el URI de redirección `https://<tu-dominio>/auth/google/callback`. Copia el ID y el secreto a `GOOGLE_CLIENT_ID` y `GOOGLE_CLIENT_SECRET`, y pon el mismo URI en `GOOGLE_REDIRECT_URI`.
    * Para pruebas locales añade también `http://localhost:3005/auth/google/callback`. Google acepta `http` solo para `localhost`.
 8. **Publicar (cuando toque):** en *Audience* pulsa *Publish app* y envía la verificación. Google pide justificar el uso del scope y un vídeo que muestre el flujo de consentimiento y el uso de los datos, y después la evaluación CASA.
 
@@ -401,7 +401,7 @@ Las sirve el propio servicio desde `apps/api/public/`, sin `x-api-key`. Son las 
 Con el servicio desplegado (o en local con `pnpm run dev`) y `SERVICE_API_KEY` en el entorno:
 
 ```bash
-BASE=https://<DOMAIN>   # o http://localhost:3005
+BASE=https://<tu-dominio>   # o http://localhost:3005
 # 1. URL de consentimiento: ábrela en el navegador con una cuenta de prueba y acepta
 curl -s -H "x-api-key: $SERVICE_API_KEY" $BASE/auth/google/login
 # 2. La cuenta aparece conectada
@@ -416,21 +416,6 @@ curl -s -X DELETE -H "x-api-key: $SERVICE_API_KEY" $BASE/accounts/<cuenta>
 ```
 
 ---
-
-## Despliegue con Caddy (HTTPS)
-
-Alternativa a Dokploy: `docker-compose.yml` levanta el servicio junto con [Caddy](https://caddyserver.com), que actúa como reverse proxy y obtiene certificados TLS automáticamente. La app no publica puertos: solo es accesible a través de Caddy.
-
-1. Copia `.env.example` a `.env` y completa las variables (incluyendo `DOMAIN`, p. ej. `facturas.tu-dominio.com`, y `DATABASE_URL` de una base de datos accesible desde el servidor).
-2. Apunta el DNS del dominio al servidor y abre los puertos `80` y `443` (TCP) y `443` (UDP, HTTP/3).
-3. Ajusta `GOOGLE_REDIRECT_URI` a `https://<DOMAIN>/auth/google/callback` y regístrala en Google Cloud Console.
-4. Inicia:
-   ```bash
-   docker compose up -d --build
-   ```
-5. Comprueba `https://<DOMAIN>/health`.
-
-`TRUST_PROXY=1` ya está fijado en el compose (un único proxy delante). Si añades otro proxy o CDN delante de Caddy, súbelo en consecuencia; si no, el rate limiting vería la IP del proxy en lugar de la del cliente. Los certificados se guardan en el volumen `caddy_data`: no lo borres o se volverán a solicitar.
 
 ## Despliegue en Dokploy
 
@@ -454,7 +439,7 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `CORS_ORIGINS`, `TRUST_PROXY`, `RATE_LIMIT_GLOBAL`, `RATE_LIMIT_SCAN`: (Opcionales) ver "Seguridad y Autenticación". En Dokploy `TRUST_PROXY=1` (valor por defecto).
      * `SCAN_CONCURRENCY`, `MAX_PDF_BYTES`, `MAX_PDF_PAGES`, `PDF_PARSE_TIMEOUT_MS`, `MAX_ZIP_ENTRIES`, `MAX_ZIP_UNCOMPRESSED_BYTES`: (Opcionales) concurrencia y límites del escaneo, ver `POST /scan`.
      * `MAX_ACTIVE_SCANS`, `MAX_ACTIVE_SCANS_PER_ACCOUNT`: (Opcionales) escaneos simultáneos por proceso y por cuenta.
-     * `SHUTDOWN_TIMEOUT_MS`: (Opcional, por defecto `25000`) espera a las peticiones en curso al parar. El periodo de gracia del contenedor debe ser mayor (Docker usa 10 s por defecto).
+     * `SHUTDOWN_TIMEOUT_MS`: (Opcional, por defecto `25000`) espera a las peticiones en curso al parar. El periodo de gracia del contenedor debe ser mayor, unos 30 s (Docker usa 10 s por defecto).
      * `AUDIT_RETENTION_DAYS`: (Opcional, por defecto `90`) días que se conserva el `AuditLog`; las filas más antiguas se borran al arrancar y cada 24 h.
      * `GOOGLE_CLIENT_ID`: Tu ID de cliente OAuth de Google.
      * `GOOGLE_CLIENT_SECRET`: Tu secreto de cliente OAuth de Google.

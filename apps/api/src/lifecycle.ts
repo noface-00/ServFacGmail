@@ -65,7 +65,7 @@ export function handleShutdownSignals(server: Server): void {
   const shutdown = async (signal: string) => {
     if (shuttingDown) return;
     console.log(`${signal} received, waiting for the requests in progress...`);
-    // In case the cleanup hangs too. Below the 30 s that docker-compose waits before killing.
+    // In case the cleanup hangs too. Below the 30 s of grace the README asks for.
     setTimeout(() => process.exit(1), SHUTDOWN_TIMEOUT_MS + 3000).unref();
     const finished = await closeGracefully(server, async () => {
       // Audit rows are written when each response closes: let them start before disconnecting.
