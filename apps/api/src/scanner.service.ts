@@ -173,7 +173,7 @@ export interface InvoiceCache {
  * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
  * whenever a parser change should be re-applied to messages that were already scanned.
  */
-export const PARSER_VERSION = 4;
+export const PARSER_VERSION = 5;
 
 const MAX_MESSAGES_PER_SCAN = 500;
 
@@ -223,13 +223,18 @@ export function readZipInvoiceFiles(buffer: Buffer): { xmls: ZipFile[]; pdfs: Zi
 }
 
 /**
- * Identity of an invoice across messages: the real access key / UUID, or issuer + number.
- * `undefined` when neither is known (such invoices are never treated as duplicates).
+ * Identity of an invoice across messages: the real access key / UUID, issuer + number, or
+ * sender + number + total. `undefined` when none is known (such invoices are never treated as duplicates).
  */
 export function invoiceKey(inv: ParsedInvoiceData): string | undefined {
   if (inv.claveAcceso) return `clave:${inv.claveAcceso.trim().toUpperCase()}`;
   if (inv.supplierRuc && inv.numeroFactura) {
     return `num:${inv.supplierRuc.replace(/\W/g, '').toUpperCase()}:${inv.numeroFactura.replace(/\s/g, '').toUpperCase()}`;
+  }
+  if (inv.senderEmail && inv.numeroFactura && inv.total !== undefined) {
+    // PDFs often lack the tax id. The total guards against a misread number, and the name against
+    // billing platforms that send for several suppliers.
+    return `mail:${inv.senderEmail.toLowerCase()}:${inv.supplierName ?? ''}:${inv.numeroFactura.replace(/\s/g, '').toUpperCase()}:${inv.total}`;
   }
   return undefined;
 }

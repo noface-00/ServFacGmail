@@ -360,7 +360,7 @@ function rideItems(lines: string[]): ParsedItem[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-/** A tax document that is not an invoice or credit note (withholding, delivery note, payment…). */
+/** A document that is not an invoice or credit note (withholding, delivery note, payment, proforma…). */
 export class UnsupportedDocumentError extends Error {
   constructor(readonly documentType: string) {
     super(`Unsupported document type: ${documentType}`);
@@ -468,6 +468,8 @@ const COMPANY_SUFFIX_RE =
   /\b(?:Co\.,?\s*Ltd\.?|Ltd\.?|Limited|LLC|L\.L\.C\.|Inc\.?|Corp\.?|Corporation|GmbH|AG|S\.A\.S?\.?|S\.L\.U?\.?|S\.r\.l\.|SRL|B\.V\.|N\.V\.|SAS|SARL|Oy|AB|A\/S|PLC|Pty|有限公司)(?=\s|$|[,.])/i;
 
 const SELLER_LABEL_RE = /^\s*(?:seller|supplier|vendor|exporter|shipper|from|beneficiary|issued\s+by|销售方|销方)\s*[:：]?\s*/i;
+/** Payment details such as "Beneficiary Account Number: …", which are not the seller's name. */
+const BANK_DETAIL_RE = /^(?:bank\s*)?(?:(?:account|acct|a\/c)\.?\s*(?:number|no\b|name|holder|#|[:：]|\d|$)|(?:iban|swift|bic|routing|aba)\b|(?:name|address|branch)?\s*(?:[:：]|$))/i;
 const BUYER_LABEL_RE = /\b(?:bill(?:ed)?\s+to|ship(?:ped)?\s+to|sold\s+to|invoice\s+to|customer|buyer|consignee|client|recipient|购买方|购方)\b/i;
 
 function genericSupplierName(lines: string[]): string | undefined {
@@ -475,9 +477,9 @@ function genericSupplierName(lines: string[]): string | undefined {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(SELLER_LABEL_RE);
     if (!m) continue;
-    const rest = lines[i].slice(m[0].length).replace(/^名称[:：]\s*/, '').trim();
+    const rest = lines[i].slice(m[0].length).replace(/^(?:名称|name)\s*[:：]\s*/i, '').trim();
     const candidate = rest || lines[i + 1]?.trim();
-    if (candidate && /[A-Za-z一-鿿]{2}/.test(candidate) && !candidate.includes('@')) return candidate;
+    if (candidate && /[A-Za-z一-鿿]{2}/.test(candidate) && !candidate.includes('@') && !BANK_DETAIL_RE.test(candidate)) return candidate;
   }
   // 2. First line with a company suffix that is not inside a buyer/ship-to block.
   let buyerBlockUntil = -1;
@@ -485,6 +487,7 @@ function genericSupplierName(lines: string[]): string | undefined {
     if (BUYER_LABEL_RE.test(lines[i])) buyerBlockUntil = i + 3;
     if (i <= buyerBlockUntil) continue;
     const l = lines[i].trim();
+    if (/^(?:(?:beneficiary|receiving|intermediary)(?:'s)?\s+)?bank\b.*[:：]/i.test(l)) continue;
     if (COMPANY_SUFFIX_RE.test(l) && l.length <= 120) return l;
   }
   return undefined;
@@ -500,7 +503,22 @@ function detectCurrency(text: string): string | undefined {
   return undefined;
 }
 
+const PROFORMA = String.raw`pro[-\s]?forma(?:\s+invoice)?|factura\s+pro-?forma`;
+const INVOICE_TITLE_RE = /^(?:(?:commercial|tax|sales)\s+)?invoice$/i;
+
+/** Quotes and orders that look like invoices, told apart by their title: an invoice may mention them. */
+function nonInvoiceTitle(lines: string[]): string | undefined {
+  if (lines.some((l) => INVOICE_TITLE_RE.test(l))) return undefined;
+  if (lines.some((l) => new RegExp(`^(?:${PROFORMA})$`, 'i').test(l))) return 'proforma';
+  // The rest may also be references ("Proforma Invoice No. 12") in a document with its own invoice number.
+  if (lines.some((l) => /^invoice\s*(?:no\b|number|#)/i.test(l))) return undefined;
+  if (lines.some((l) => new RegExp(`^(?:${PROFORMA})\\s*(?:no\\b|number|#|:)`, 'i').test(l))) return 'proforma';
+  return lines.some((l) => /^order\s+confirmation\s*(?:$|no\b|number|#|:)/i.test(l)) ? 'orderConfirmation' : undefined;
+}
+
 function parseGeneric(text: string, lines: string[]): ParsedInvoiceData {
+  const notInvoice = nonInvoiceTitle(lines);
+  if (notInvoice) throw new UnsupportedDocumentError(notInvoice);
   const moneda = detectCurrency(text);
 
   let numeroFactura: string | undefined;

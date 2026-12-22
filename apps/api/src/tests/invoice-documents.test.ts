@@ -143,6 +143,13 @@ describe('Invoice documents', () => {
       expect(facturas).toEqual([expect.objectContaining({ numeroFactura: '001-001-000000009', total: 11.5 })]);
     });
 
+    test('a proforma goes to fallidas with its type', async () => {
+      const { facturas, fallidas, resumen } = await scan({ 'p.pdf': 'ACME LLC\nPROFORMA INVOICE\nGrand Total: 50.00', 'i.pdf': generic('99', '50.00') });
+      expect(facturas.map((f) => f.numeroFactura)).toEqual(['99']);
+      expect(fallidas).toEqual([expect.objectContaining({ filename: 'p.pdf', error: `${NOT_AN_INVOICE_ERROR}: proforma` })]);
+      expect(resumen?.fallidasPorTipo).toEqual({ noEsFactura: 1 });
+    });
+
     test('the PDF of a payment under another name does not become an invoice', async () => {
       const { facturas } = await scan({ 'pago.xml': cfdi('P'), 'comprobante.pdf': generic('P-1', '10.00') });
       expect(facturas).toEqual([]);
