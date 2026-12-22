@@ -419,17 +419,18 @@ curl -s -X DELETE -H "x-api-key: $SERVICE_API_KEY" $BASE/accounts/<cuenta>
 
 ## Despliegue en Dokploy
 
-Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una plataforma autohospedada basada en Docker) mediante el uso del `Dockerfile` multi-stage incluido.
+Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una plataforma autohospedada basada en Docker) con la imagen que publica GitHub o con el `Dockerfile` incluido.
 
 ### Pasos para el Despliegue:
 
 1. **Crear la aplicación en Dokploy**:
-   - En tu panel de Dokploy, ve a **Projects**, selecciona tu proyecto (o crea uno nuevo) y crea una nueva **Application**.
-   - Conecta tu cuenta de GitHub/GitLab y selecciona el repositorio `ServFacGmail` y la rama de despliegue (por ejemplo, `main`).
+   - En **Projects**, abre tu proyecto y crea una nueva **Application**.
 
-2. **Configurar el tipo de Build**:
-   - En la sección **Build Configuration** de la aplicación, selecciona **Dockerfile** como el método de compilación.
-   - Asegúrate de dejar la ruta del Dockerfile como `./Dockerfile` (la raíz del proyecto).
+2. **Elegir la imagen**:
+   - Como origen (**Provider**) elige **Docker** y pon la imagen `ghcr.io/noface-00/servfacgmail:latest`. GitHub la publica en cada cambio de `main` que pasa los tests.
+   - Si el paquete es privado, añade el registro `ghcr.io` con tu usuario de GitHub y un token con permiso `read:packages`.
+   - Para volver a una versión anterior, cambia `latest` por el SHA completo de su commit.
+   - Alternativa sin imagen publicada: compilar en el servidor desde el repositorio, con **Dockerfile Path** `apps/api/Dockerfile` y **Docker Context Path** `.`.
 
 3. **Configurar Variables de Entorno**:
    - Ve a la pestaña **Environment** en la configuración de la aplicación de Dokploy.
@@ -449,8 +450,9 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
 
    Al arrancar, el contenedor aplica automáticamente las migraciones pendientes de Prisma (`prisma migrate deploy`) antes de iniciar el servidor.
 
-4. **Configurar Puertos y Redirección**:
-   - En la sección de **Ports**, asegúrate de exponer el puerto configurado (ej. `3005`). Dokploy redirigirá automáticamente el tráfico HTTPS de tu dominio asignado al puerto `3005` del contenedor.
+4. **Configurar el dominio**:
+   - En **Domains**, añade tu dominio con **Container Port** `3005`, HTTPS y Let's Encrypt. No hace falta publicar nada en **Ports**.
 
 5. **Desplegar**:
-   - Haz clic en **Deploy**. Dokploy clonará el repositorio, ejecutará el build multi-stage definido en el `Dockerfile` (compilando el TypeScript y descartando las dependencias de desarrollo para mantener la imagen ligera), y arrancará el servicio.
+   - Haz clic en **Deploy**. Dokploy descarga la imagen y arranca el servicio. Comprueba `https://<tu-dominio>/ready`.
+   - Para actualizar, espera a que GitHub publique la imagen nueva y vuelve a pulsar **Deploy**.
