@@ -89,7 +89,7 @@ import type { InvoiceCacheService as Cache } from '../invoice-cache.service.js';
         client.emit('tokens', event);
         (event as any).refresh_token = 'refresh'; // google-auth-library does this right after emitting
       }
-      while (update.mock.calls.length < expected) await new Promise((resolve) => setTimeout(resolve, 5));
+      for (let i = 0; i < 800 && update.mock.calls.length < expected; i++) await new Promise((resolve) => setTimeout(resolve, 5));
       await Promise.all(update.mock.results.map((result) => result.value));
     };
     afterEach(() => jest.restoreAllMocks());

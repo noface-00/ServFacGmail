@@ -65,5 +65,5 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
   CMD node -e "fetch('http://localhost:' + (process.env.PORT || 3005) + '/health').then(r => process.exit(r.status === 200 ? 0 : 1)).catch(() => process.exit(1))"
 
 # Apply pending Prisma migrations before starting the server (DATABASE_URL is only
-# available as a runtime env var in Dokploy, not at build time).
-CMD ["sh", "-c", "pnpm exec prisma migrate deploy && pnpm start"]
+# available as a runtime env var in Dokploy, not at build time). `exec` makes node receive SIGTERM.
+CMD ["sh", "-c", "pnpm exec prisma migrate deploy && exec node dist/index.js"]

@@ -20,6 +20,8 @@ export interface ScanRequest {
   sinceDate?: string; // ISO date string
   /** Enables the processed-message cache when the service has one. */
   accountEmail?: string;
+  /** Aborted when the client disconnects: the scan stops calling Gmail and rejects. */
+  signal?: AbortSignal;
 }
 
 export interface ScanSentRequest {
@@ -28,6 +30,7 @@ export interface ScanSentRequest {
   clientEmails?: string[];
   sinceDate?: string; // ISO date string
   accountEmail?: string;
+  signal?: AbortSignal;
 }
 
 export interface ParsedItem {
@@ -727,6 +730,7 @@ export class ScannerService {
       direction: 'received',
       authorizedEmails: req.supplierEmails,
       accountEmail: req.accountEmail,
+      signal: req.signal,
     });
   }
 
@@ -745,11 +749,12 @@ export class ScannerService {
       direction: 'sent',
       authorizedEmails: req.clientEmails,
       accountEmail: req.accountEmail,
+      signal: req.signal,
     });
   }
 
   /** Lists the matching messages (paginated, capped at `MAX_MESSAGES_PER_SCAN`). */
-  private async listMessages(gmail: gmail_v1.Gmail, query: string, direction: ScanDirection) {
+  private async listMessages(gmail: gmail_v1.Gmail, query: string, direction: ScanDirection, signal?: AbortSignal) {
     const messages: gmail_v1.Schema$Message[] = [];
     let pageToken: string | undefined = undefined;
     let truncated = false;
@@ -761,7 +766,7 @@ export class ScannerService {
           q: query,
           maxResults: 500,
           pageToken,
-        }));
+        }), { signal });
         if (response.data.messages) {
           messages.push(...response.data.messages);
         }
@@ -791,14 +796,15 @@ export class ScannerService {
     direction: ScanDirection;
     authorizedEmails: string[];
     accountEmail?: string;
+    signal?: AbortSignal;
   }): Promise<ScanResult> {
     const startedAt = Date.now();
-    const { authClient, query, direction, accountEmail } = params;
+    const { authClient, query, direction, accountEmail, signal } = params;
     const authorized = new Set(params.authorizedEmails.map((email) => email.trim().toLowerCase()));
     const gmail = google.gmail({ version: 'v1', auth: authClient });
 
     console.log(`Searching Gmail${direction === 'sent' ? ' (sent)' : ''} with query: "${query}"`);
-    const { messages, truncated } = await this.listMessages(gmail, query, direction);
+    const { messages, truncated } = await this.listMessages(gmail, query, direction, signal);
 
     const ids = messages.map((m) => m.id).filter((id): id is string => !!id);
     if (ids.length === 0) {
@@ -821,9 +827,11 @@ export class ScannerService {
     }
 
     const pending = ids.filter((id) => !cachedResults.has(id));
-    const processed = await mapWithConcurrency(pending, SCAN_CONCURRENCY, (id) =>
-      this.processMessage(gmail, id, direction, authorized, accountEmail),
-    );
+    const processed = await mapWithConcurrency(pending, SCAN_CONCURRENCY, async (id) => {
+      signal?.throwIfAborted();
+      return this.processMessage(gmail, id, direction, authorized, accountEmail, signal);
+    });
+    signal?.throwIfAborted(); // messages cut off halfway must not be cached or returned
     const processedById = new Map(pending.map((id, i) => [id, processed[i]]));
 
     if (useCache) {
@@ -873,6 +881,7 @@ export class ScannerService {
     direction: ScanDirection,
     authorized: Set<string>,
     accountEmail?: string,
+    signal?: AbortSignal,
   ): Promise<ProcessedMessage> {
     const messageInvoices: ParsedInvoiceData[] = [];
     const fallidas: FailedInvoice[] = [];
@@ -884,7 +893,7 @@ export class ScannerService {
           userId: 'me',
           messageId,
           id: attachmentId,
-        }));
+        }), { signal });
         const dataBase64Url = attachment.data.data;
         return dataBase64Url ? Buffer.from(dataBase64Url, 'base64') : undefined;
       } catch (err: any) {
@@ -899,7 +908,7 @@ export class ScannerService {
         userId: 'me',
         id: messageId,
         fields: MESSAGE_FIELDS,
-      }));
+      }), { signal });
 
       const headers = msg.data.payload?.headers || [];
       // Received: the sender is the From address. Sent: the account sent it and the
@@ -1071,6 +1080,7 @@ export class ScannerService {
         || xmlInvoices.some((xml) => isSameInvoice(pdf, xml, probablyCopies && xmlsWithoutPdf.includes(xml)));
 
       for (const { buffer: zipped, ...file } of pendingPdfs) {
+        signal?.throwIfAborted();
         try {
           const buffer = zipped ?? (await download(file.attachmentId));
           if (!buffer) {
