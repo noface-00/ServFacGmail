@@ -176,6 +176,11 @@ Verifica el estado de salud y disponibilidad del servicio (no requiere API Key).
 
 ---
 
+### `GET /ready`
+Comprueba que el servicio puede trabajar: configuración completa y PostgreSQL disponible. Responde `200` o `503` con `{ "status": "...", "checks": { "config": true, "database": true } }`. No requiere API Key. Úsalo para monitorización; `/health` solo indica que el proceso está vivo.
+
+---
+
 ### 2. `POST /scan`
 Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `supplierEmails`. Antes de descargar nada comprueba que el remitente real esté en esa lista; después descarga los archivos adjuntos (XML/ZIP/PDF) y extrae la información estructurada de las facturas. La cuenta de Gmail a usar debe estar previamente conectada (ver [Conexión de cuentas de Gmail (OAuth)](#conexión-de-cuentas-de-gmail-oauth)); el servicio resuelve y renueva internamente sus tokens.
 
@@ -237,6 +242,7 @@ Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `su
   * **`tipoDocumento`:** en resultados XML y en PDF de Ecuador con clave de acceso: `"factura"` o `"notaCredito"` (UBL `CreditNote`, SRI `notaCredito`, DTE 61, CFDI tipo `E`). El total de una nota de crédito viene en positivo: hay que restarlo, no sumarlo.
   * **`claveAcceso`:** ya no se rellena con el `messageId` cuando el documento no trae clave. Para identificar el origen de una factura usa `messageId` + `attachmentId`.
   * **Conexión con Gmail:** los mensajes se procesan en paralelo (`SCAN_CONCURRENCY`, por defecto 8) y las llamadas reintentan con backoff ante `429`/`5xx` y cortes de red. Si Google revocó la autorización (`invalid_grant`), responde **`409`** pidiendo volver a conectar la cuenta.
+  * **Escaneos simultáneos:** como máximo `MAX_ACTIVE_SCANS` (4) a la vez y `MAX_ACTIVE_SCANS_PER_ACCOUNT` (2) por cuenta. Por encima responde **`429`** con `Retry-After`. Si el cliente se desconecta, el escaneo se cancela.
   * **Límites de PDF/ZIP:** un PDF de más de `MAX_PDF_BYTES` (15 MB) o que tarde más de `PDF_PARSE_TIMEOUT_MS` (10 s) va a `fallidas`; de un PDF de más de `MAX_PDF_PAGES` (6) páginas solo se leen las 2 primeras y las 2 últimas. Un ZIP con más de `MAX_ZIP_ENTRIES` (50) archivos o más de `MAX_ZIP_UNCOMPRESSED_BYTES` (30 MB) descomprimidos va a `fallidas`.
 
 ---
@@ -447,6 +453,8 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `SERVICE_API_KEY`: Clave maestra (admin). Úsala para crear las API keys por cliente (`POST /admin/api-keys`).
      * `CORS_ORIGINS`, `TRUST_PROXY`, `RATE_LIMIT_GLOBAL`, `RATE_LIMIT_SCAN`: (Opcionales) ver "Seguridad y Autenticación". En Dokploy `TRUST_PROXY=1` (valor por defecto).
      * `SCAN_CONCURRENCY`, `MAX_PDF_BYTES`, `MAX_PDF_PAGES`, `PDF_PARSE_TIMEOUT_MS`, `MAX_ZIP_ENTRIES`, `MAX_ZIP_UNCOMPRESSED_BYTES`: (Opcionales) concurrencia y límites del escaneo, ver `POST /scan`.
+     * `MAX_ACTIVE_SCANS`, `MAX_ACTIVE_SCANS_PER_ACCOUNT`: (Opcionales) escaneos simultáneos por proceso y por cuenta.
+     * `SHUTDOWN_TIMEOUT_MS`: (Opcional, por defecto `25000`) espera a las peticiones en curso al parar. El periodo de gracia del contenedor debe ser mayor (Docker usa 10 s por defecto).
      * `AUDIT_RETENTION_DAYS`: (Opcional, por defecto `90`) días que se conserva el `AuditLog`; las filas más antiguas se borran al arrancar y cada 24 h.
      * `GOOGLE_CLIENT_ID`: Tu ID de cliente OAuth de Google.
      * `GOOGLE_CLIENT_SECRET`: Tu secreto de cliente OAuth de Google.

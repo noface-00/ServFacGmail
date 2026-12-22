@@ -78,6 +78,18 @@ describe('gmail.util', () => {
   });
 
   describe('mapWithConcurrency', () => {
+    test('after a failure starts nothing else and waits for the calls in flight', async () => {
+      const events: string[] = [];
+      const slow = async (n: number) => {
+        events.push(`start ${n}`);
+        if (n === 1) throw new Error('boom');
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        events.push(`end ${n}`);
+      };
+      await expect(mapWithConcurrency([1, 2, 3, 4], 2, slow)).rejects.toThrow('boom');
+      expect(events).toEqual(['start 1', 'start 2', 'end 2']);
+    });
+
     test('keeps the input order', async () => {
       const result = await mapWithConcurrency([30, 10, 20], 3, async (ms, i) => {
         await new Promise((r) => setTimeout(r, ms));

@@ -270,6 +270,17 @@ describe('Authentication and security hardening', () => {
       expect(mockAuditCreate.mock.calls[0][0].data.apiKeyId).toBeNull();
     });
 
+    test('denied requests are recorded too', async () => {
+      mockVerifyKey.mockResolvedValue(scoped);
+      expect((await scan('sfg_ok', { accountEmail: 'other@empresa.com', sinceDate: '2026-06-01', supplierEmails: ['p@x.com'] })).status).toBe(403);
+      expect((await request(app).delete('/accounts/a@empresa.com').set('x-api-key', 'sfg_ok')).status).toBe(403);
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(mockAuditCreate.mock.calls.map(([{ data }]) => [data.apiKeyId, data.accountEmail, data.statusCode])).toEqual([
+        ['key-1', 'other@empresa.com', 403],
+        ['key-1', 'a@empresa.com', 403],
+      ]);
+    });
+
     test('a failing audit write does not break the response', async () => {
       const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
       mockAuditCreate.mockRejectedValue(new Error('db down'));
