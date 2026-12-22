@@ -67,6 +67,47 @@ import type { InvoiceCacheService as Cache } from '../invoice-cache.service.js';
     expect(await readKey('both')).toEqual({ accounts: [], revoked: true });
   });
 
+  describe('reconnecting an account', () => {
+    const { google } = require('googleapis');
+    const { decrypt } = require('../crypto.util.js');
+    const { signState } = require('../oauth-state.js');
+    const stored = async () => {
+      const row = await prisma.gmailAccount.findUnique({ where: { email: A } });
+      return [decrypt(row.accessTokenEnc), decrypt(row.refreshTokenEnc)];
+    };
+    /** Google's callback, returning these tokens. */
+    const connect = (tokens: object) => {
+      jest.spyOn(google.auth.OAuth2.prototype, 'getToken').mockImplementation(async () => ({ tokens }));
+      jest.spyOn(google, 'gmail').mockReturnValue({ users: { getProfile: async () => ({ data: { emailAddress: A } }) } } as any);
+      return accounts.handleCallback('code', signState());
+    };
+    afterEach(() => jest.restoreAllMocks());
+
+    test('keeps the stored refresh token when Google sends only an access token', async () => {
+      await createAccount(A);
+      await connect({ access_token: 'new-access' });
+      expect(await stored()).toEqual(['new-access', 'refresh']);
+    });
+
+    test('a scan started before the reconnection cannot overwrite the new tokens', async () => {
+      await createAccount(A);
+      const oldClient = await accounts.getAuthorizedClient(A);
+      await connect({ access_token: 'new-access', refresh_token: 'new-refresh' });
+      oldClient.emit('tokens', { access_token: 'stale-access', refresh_token: 'stale-refresh' });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(await stored()).toEqual(['new-access', 'new-refresh']);
+    });
+
+    test('a client keeps saving its refreshes, also after Google rotates the refresh token', async () => {
+      await createAccount(A);
+      const client = await accounts.getAuthorizedClient(A);
+      client.emit('tokens', { access_token: 'a2', refresh_token: 'r2' });
+      client.emit('tokens', { access_token: 'a3' });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      expect(await stored()).toEqual(['a3', 'r2']);
+    });
+  });
+
   test('scanned invoices: cache, download permission, partial messages and cascade delete', async () => {
     await createAccount(A);
     const result = (facturas: object[]) => ({ facturas, fallidas: [], addresses: ['s@x.com'] });
