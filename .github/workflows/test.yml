@@ -8,9 +8,21 @@ on:
 jobs:
   api:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: ci
+          POSTGRES_PASSWORD: ci
+          POSTGRES_DB: ci
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U ci" --health-interval 5s --health-timeout 5s --health-retries 10
     env:
-      # prisma generate (postinstall) and the build read it; tests never connect to a database.
+      # Throwaway database of this job.
       DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
+      # Turns on the tests that need a real PostgreSQL (persistence.db.test.ts).
+      TEST_DATABASE_URL: postgresql://ci:ci@localhost:5432/ci
     steps:
       - uses: actions/checkout@v4
 
@@ -27,6 +39,12 @@ jobs:
 
       - name: Build (tsc)
         run: pnpm --filter @servfac/api run build
+
+      - name: Migrations apply to an empty database and match the schema
+        working-directory: apps/api
+        run: |
+          pnpm exec prisma migrate deploy
+          pnpm exec prisma migrate diff --from-config-datasource --to-schema prisma/schema.prisma --exit-code
 
       - name: Test
         run: pnpm --filter @servfac/api test
