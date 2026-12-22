@@ -163,7 +163,8 @@ export class AccountsService {
     // reconnection must not overwrite the new credentials. Chained, because a rotation changes it.
     let currentRefreshTokenEnc = account.refreshTokenEnc;
     let saving: Promise<void> = Promise.resolve();
-    oauth2Client.on('tokens', (tokens) => {
+    oauth2Client.on('tokens', (emitted) => {
+      const tokens = { ...emitted }; // the library modifies the object after emitting it
       saving = saving.then(async () => {
         const refreshTokenEnc = tokens.refresh_token ? encrypt(tokens.refresh_token) : currentRefreshTokenEnc;
         const { count } = await prisma.gmailAccount.updateMany({
