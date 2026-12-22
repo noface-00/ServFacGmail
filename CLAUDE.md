@@ -97,6 +97,8 @@ Tests mock `googleapis` (`google.gmail`, `google.auth.OAuth2`) — no live netwo
 
 ## Deployment
 
+The `image` job of `.github/workflows/test.yml` publishes `ghcr.io/noface-00/servfacgmail` (`latest` + commit SHA) on every push to `main` that passes the tests; Dokploy pulls it.
+
 Deployed via a multi-stage `Dockerfile` (builder compiles TypeScript, runner installs only production deps) to Dokploy. Both stages copy `prisma.config.ts` and `prisma/` and run `pnpm install --frozen-lockfile` *before* anything else, because `postinstall: prisma generate` needs the schema present. The container's `CMD` runs `pnpm exec prisma migrate deploy` before `exec node dist/index.js`, since `DATABASE_URL` is a Dokploy runtime env var, not available at build time. See the "Despliegue en Dokploy" section of `README.md` for the full list of required environment variables (`SERVICE_API_KEY` (master key), `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_REDIRECT_URI`, `DATABASE_URL`, `TOKEN_ENCRYPTION_KEY`).
 
 ## Roadmap / known gaps
