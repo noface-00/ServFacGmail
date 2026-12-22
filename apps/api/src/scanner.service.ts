@@ -471,16 +471,18 @@ export class ScannerService {
    */
   private async parseXMLInvoice(xmlContent: string): Promise<ParsedInvoiceData | undefined> {
     try {
-      const parser = new xml2js.Parser({ explicitArray: true, ignoreAttrs: false });
-      let result = await parser.parseStringPromise(xmlContent);
+      // A new parser each time: a reused one never settles when the text has no root element.
+      const parse = (xml: string) => new xml2js.Parser({ explicitArray: true, ignoreAttrs: false }).parseStringPromise(xml);
+      let result = await parse(xmlContent);
 
       // Check if there is an authorization envelope wrapping the invoice in CDATA (Ecuador SRI style)
       const comprobanteRaw = this.findDeepValue(result, 'comprobante');
       if (comprobanteRaw) {
-        const comprobanteStr = this.getText(comprobanteRaw);
+        // Some issuers escape the CDATA marks, which then arrive as text.
+        const comprobanteStr = this.getText(comprobanteRaw).trim().replace(/^<!\[CDATA\[\s*([\s\S]*?)\s*\]\]>$/, '$1');
         if (comprobanteStr.startsWith('<')) {
           try {
-            const innerResult = await parser.parseStringPromise(comprobanteStr);
+            const innerResult = await parse(comprobanteStr);
             if (innerResult) {
               result = innerResult;
             }

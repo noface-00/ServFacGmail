@@ -148,6 +148,21 @@ describe('Invoice documents', () => {
       expect(facturas).toEqual([]);
     });
 
+    // Some Ecuadorian issuers escape the CDATA marks, so they are part of the text.
+    const escaped = (xml: string) =>
+      envelope('').replace('<![CDATA[]]>', `<![CDATA[${xml}]]>`.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'));
+
+    test('reads an invoice whose CDATA marks are escaped', async () => {
+      const { facturas, fallidas } = await scan({ 'A.xml': escaped(`<?xml version="1.0"?>${sriInvoice()}`) });
+      expect(fallidas).toEqual([]);
+      expect(facturas).toEqual([expect.objectContaining({ origen: 'xml', tipoDocumento: 'factura', total: 11.5 })]);
+    });
+
+    test.each(['<!-- empty -->', '<?xml version="1.0"?>'])('an envelope with no document inside (%s) does not hang the scan', async (inner) => {
+      const { facturas } = await scan({ 'A.xml': escaped(inner), 'B.xml': sriInvoice() });
+      expect(facturas.filter((f) => f.total === 11.5)).toHaveLength(1);
+    });
+
     test('invoices and credit notes are still returned', async () => {
       for (const xml of [sriInvoice(), envelope(sriInvoice()), dte('33'), cfdi('I'), ubl('Invoice')]) {
         expect((await scan({ 'f.xml': xml })).facturas).toEqual([expect.objectContaining({ tipoDocumento: 'factura' })]);
