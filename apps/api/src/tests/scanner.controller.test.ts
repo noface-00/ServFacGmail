@@ -41,8 +41,12 @@ jest.mock('../api-keys.service.js', () => {
   };
 });
 
+const mockFindProcessed = jest.fn();
 jest.mock('../prisma.js', () => ({
-  prisma: { auditLog: { create: jest.fn().mockResolvedValue({}) } },
+  prisma: {
+    auditLog: { create: jest.fn().mockResolvedValue({}) },
+    processedMessage: { findFirst: (...args: any[]) => mockFindProcessed(...args) },
+  },
 }));
 
 describe('ScannerController Integration Tests', () => {
@@ -55,6 +59,8 @@ describe('ScannerController Integration Tests', () => {
     mockScan.mockReset();
     mockScanSent.mockReset();
     mockDownloadInvoicePDF.mockReset();
+    mockFindProcessed.mockReset();
+    mockFindProcessed.mockResolvedValue({ messageId: 'msg-123' });
     mockGetAuthorizedClient.mockReset();
     mockGetAuthorizedClient.mockResolvedValue(fakeAuthClient);
     // Setup environmental variables including test API Key
@@ -63,8 +69,9 @@ describe('ScannerController Integration Tests', () => {
       SERVICE_API_KEY: 'test-api-key',
       GOOGLE_CLIENT_ID: 'env-client-id',
       GOOGLE_CLIENT_SECRET: 'env-client-secret',
-      SUPPLIER_EMAILS: 'default1@test.com,default2@test.com',
-      CLIENT_EMAILS: 'clientdefault1@test.com,clientdefault2@test.com',
+      // Global lists must be ignored: each request names its own authorized addresses.
+      SUPPLIER_EMAILS: 'default1@test.com',
+      CLIENT_EMAILS: 'clientdefault1@test.com',
     };
   });
 
@@ -135,7 +142,7 @@ describe('ScannerController Integration Tests', () => {
       const response = await request(app)
         .post('/scan')
         .set('x-api-key', 'test-api-key')
-        .send({ accountEmail: 'compras@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
+        .send({ accountEmail: 'compras@empresa.com', supplierEmails: ['s@test.com'], sinceDate: '2026-06-01T00:00:00.000Z' });
 
       expect(response.status).toBe(404);
       expect(response.body.userMessage).toContain('/auth/google/login');
@@ -169,17 +176,33 @@ describe('ScannerController Integration Tests', () => {
       expect(mockScan).toHaveBeenCalledWith(expect.objectContaining({ accountEmail: 'compras@empresa.com' }));
     });
 
-    test('should fallback to default env supplierEmails split when omitted in body', async () => {
-      mockScan.mockResolvedValue({ facturas: [], fallidas: [], truncated: false });
+    test('returns 400 when supplierEmails is omitted, without using a global list', async () => {
       const response = await request(app)
         .post('/scan')
         .set('x-api-key', 'test-api-key')
         .send({ accountEmail: 'compras@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
 
-      expect(response.status).toBe(200);
-      expect(mockScan).toHaveBeenCalledWith(expect.objectContaining({
-        supplierEmails: ['default1@test.com', 'default2@test.com'],
-      }));
+      expect(response.status).toBe(400);
+      expect(response.body.userMessage).toContain('Lista de correos de proveedores no proporcionada.');
+      expect(mockScan).not.toHaveBeenCalled();
+    });
+
+    test.each(['/scan', '/scan-sent'])('%s rejects a free-form Gmail search (q)', async (path) => {
+      const response = await request(app)
+        .post(path)
+        .set('x-api-key', 'test-api-key')
+        .send({
+          accountEmail: 'compras@empresa.com',
+          supplierEmails: ['s@test.com'],
+          clientEmails: ['c@test.com'],
+          sinceDate: '2026-06-01',
+          q: 'subject:banco',
+        });
+
+      expect(response.status).toBe(400);
+      expect(response.body.technicalError).toContain('q: is not supported');
+      expect(mockScan).not.toHaveBeenCalled();
+      expect(mockScanSent).not.toHaveBeenCalled();
     });
 
     test('should call ScannerService.scan with the authorized client and return 200 with { facturas, count }', async () => {
@@ -217,7 +240,6 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         supplierEmails: ['supplier@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
-        q: undefined,
         accountEmail: 'compras@empresa.com',
       });
     });
@@ -228,7 +250,7 @@ describe('ScannerController Integration Tests', () => {
       const response = await request(app)
         .post('/scan')
         .set('x-api-key', 'test-api-key')
-        .send({ accountEmail: 'compras@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
+        .send({ accountEmail: 'compras@empresa.com', supplierEmails: ['s@test.com'], sinceDate: '2026-06-01T00:00:00.000Z' });
 
       expect(response.status).toBe(409);
       expect(response.body.userMessage).toContain('Vuelva a conectar la cuenta');
@@ -313,8 +335,7 @@ describe('ScannerController Integration Tests', () => {
       expect(mockScanSent).not.toHaveBeenCalled();
     });
 
-    test('should return 400 Bad Request if clientEmails is missing and CLIENT_EMAILS env is not set', async () => {
-      delete process.env.CLIENT_EMAILS;
+    test('returns 400 when clientEmails is omitted, without using a global list', async () => {
       const response = await request(app)
         .post('/scan-sent')
         .set('x-api-key', 'test-api-key')
@@ -325,26 +346,13 @@ describe('ScannerController Integration Tests', () => {
       expect(mockScanSent).not.toHaveBeenCalled();
     });
 
-    test('should fallback to default env clientEmails split when omitted in body', async () => {
-      mockScanSent.mockResolvedValue({ facturas: [], fallidas: [], truncated: false });
-      const response = await request(app)
-        .post('/scan-sent')
-        .set('x-api-key', 'test-api-key')
-        .send({ accountEmail: 'ventas@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
-
-      expect(response.status).toBe(200);
-      expect(mockScanSent).toHaveBeenCalledWith(expect.objectContaining({
-        clientEmails: ['clientdefault1@test.com', 'clientdefault2@test.com'],
-      }));
-    });
-
     test('should return 404 if the requested Gmail account is not connected', async () => {
       mockGetAuthorizedClient.mockRejectedValue(new AccountNotFoundError('ventas@empresa.com'));
 
       const response = await request(app)
         .post('/scan-sent')
         .set('x-api-key', 'test-api-key')
-        .send({ accountEmail: 'ventas@empresa.com', sinceDate: '2026-06-01T00:00:00.000Z' });
+        .send({ accountEmail: 'ventas@empresa.com', clientEmails: ['c@test.com'], sinceDate: '2026-06-01T00:00:00.000Z' });
 
       expect(response.status).toBe(404);
       expect(response.body.userMessage).toContain('/auth/google/login');
@@ -384,7 +392,6 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         clientEmails: ['cliente@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
-        q: undefined,
         accountEmail: 'ventas@empresa.com',
       });
     });
@@ -450,6 +457,23 @@ describe('ScannerController Integration Tests', () => {
         .query({ messageId: 'msg-123', attachmentId: 'att-555', accountEmail: 'compras@empresa.com' });
 
       expect(response.status).toBe(404);
+      expect(mockDownloadInvoicePDF).not.toHaveBeenCalled();
+    });
+
+    test('returns 404 without reading Gmail when no scan found an invoice in that message', async () => {
+      mockFindProcessed.mockResolvedValue(null);
+
+      const response = await request(app)
+        .get('/download-pdf')
+        .set('x-api-key', 'test-api-key')
+        .query({ messageId: 'msg-ajeno', attachmentId: 'att-555', accountEmail: 'Compras@Empresa.com' });
+
+      expect(response.status).toBe(404);
+      expect(response.body.technicalError).toContain('No scanned invoice found');
+      expect(mockFindProcessed).toHaveBeenCalledWith({
+        where: { accountEmail: 'compras@empresa.com', messageId: 'msg-ajeno', facturas: { not: [] } },
+        select: { messageId: true },
+      });
       expect(mockDownloadInvoicePDF).not.toHaveBeenCalled();
     });
 

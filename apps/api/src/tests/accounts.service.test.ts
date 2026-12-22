@@ -19,6 +19,8 @@ jest.mock('../prisma.js', () => ({
       update: jest.fn(),
       delete: jest.fn(),
     },
+    $executeRaw: jest.fn(),
+    $transaction: jest.fn((operations) => Promise.all(operations)),
   },
 }));
 
@@ -30,6 +32,7 @@ const mockedPrisma = prisma as unknown as {
     update: jest.Mock;
     delete: jest.Mock;
   };
+  $executeRaw: jest.Mock;
 };
 
 describe('AccountsService', () => {
@@ -39,6 +42,7 @@ describe('AccountsService', () => {
   let mockGenerateAuthUrl: jest.Mock;
   let mockOn: jest.Mock;
   let mockGetProfile: jest.Mock;
+  let mockRevokeToken: jest.Mock;
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -51,12 +55,14 @@ describe('AccountsService', () => {
     mockSetCredentials = jest.fn();
     mockGenerateAuthUrl = jest.fn().mockReturnValue('https://accounts.google.com/o/oauth2/v2/auth?mock=1');
     mockOn = jest.fn();
+    mockRevokeToken = jest.fn().mockResolvedValue({});
 
     (google.auth.OAuth2 as unknown as jest.Mock).mockImplementation(() => ({
       generateAuthUrl: mockGenerateAuthUrl,
       getToken: mockGetToken,
       setCredentials: mockSetCredentials,
       on: mockOn,
+      revokeToken: mockRevokeToken,
     }));
 
     mockGetProfile = jest.fn();
@@ -164,7 +170,31 @@ describe('AccountsService', () => {
   });
 
   describe('deleteAccount', () => {
-    test('throws AccountNotFoundError when Prisma cannot find the row (P2025)', async () => {
+    beforeEach(() => {
+      mockedPrisma.gmailAccount.findUnique.mockResolvedValue({ refreshTokenEnc: encrypt('stored-refresh-token') });
+      mockedPrisma.gmailAccount.delete.mockResolvedValue({});
+      mockedPrisma.$executeRaw.mockResolvedValue(0);
+    });
+
+    test('throws AccountNotFoundError when the account is not connected', async () => {
+      mockedPrisma.gmailAccount.findUnique.mockResolvedValue(null);
+      await expect(accountsService.deleteAccount('missing@empresa.com')).rejects.toThrow(AccountNotFoundError);
+      expect(mockRevokeToken).not.toHaveBeenCalled();
+    });
+
+    test('revokes the new token too when the account is reconnected meanwhile (P2025)', async () => {
+      mockedPrisma.gmailAccount.findUnique
+        .mockResolvedValueOnce({ refreshTokenEnc: encrypt('old-token') })
+        .mockResolvedValueOnce({ refreshTokenEnc: encrypt('new-token') });
+      mockedPrisma.gmailAccount.delete.mockRejectedValueOnce(Object.assign(new Error('not found'), { code: 'P2025' }));
+      await expect(accountsService.deleteAccount('a@empresa.com')).resolves.toEqual({ googleRevoked: true });
+      expect(mockRevokeToken.mock.calls).toEqual([['old-token'], ['new-token']]);
+    });
+
+    test('throws AccountNotFoundError when it was deleted meanwhile (P2025)', async () => {
+      mockedPrisma.gmailAccount.findUnique
+        .mockResolvedValueOnce({ refreshTokenEnc: encrypt('old-token') })
+        .mockResolvedValueOnce(null);
       mockedPrisma.gmailAccount.delete.mockRejectedValue(Object.assign(new Error('Record to delete does not exist.'), { code: 'P2025' }));
       await expect(accountsService.deleteAccount('missing@empresa.com')).rejects.toThrow(AccountNotFoundError);
     });
@@ -174,15 +204,27 @@ describe('AccountsService', () => {
       await expect(accountsService.deleteAccount('a@empresa.com')).rejects.toThrow('Connection refused');
     });
 
-    test('normalizes the email before deleting', async () => {
-      mockedPrisma.gmailAccount.delete.mockResolvedValue({});
-      await accountsService.deleteAccount(' Compras@Empresa.com ');
-      expect(mockedPrisma.gmailAccount.delete).toHaveBeenCalledWith({ where: { email: 'compras@empresa.com' } });
+    test('revokes the Google permission, updates the API keys and deletes the account', async () => {
+      await expect(accountsService.deleteAccount(' Compras@Empresa.com ')).resolves.toEqual({ googleRevoked: true });
+      expect(mockRevokeToken).toHaveBeenCalledWith('stored-refresh-token');
+      expect(mockedPrisma.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(mockedPrisma.gmailAccount.delete).toHaveBeenCalledWith({
+        where: { email: 'compras@empresa.com', refreshTokenEnc: expect.any(String) },
+      });
     });
 
-    test('resolves when the account is deleted successfully', async () => {
-      mockedPrisma.gmailAccount.delete.mockResolvedValue({});
-      await expect(accountsService.deleteAccount('a@empresa.com')).resolves.toBeUndefined();
+    test('counts a permission the user had already removed as revoked', async () => {
+      mockRevokeToken.mockRejectedValue(Object.assign(new Error('400'), { response: { status: 400, data: { error: 'invalid_token' } } }));
+      await expect(accountsService.deleteAccount('a@empresa.com')).resolves.toEqual({ googleRevoked: true });
+    });
+
+    test('still deletes the data when Google fails, and never logs the token', async () => {
+      const log = jest.spyOn(console, 'error').mockImplementation(() => {});
+      mockRevokeToken.mockRejectedValue(Object.assign(new Error('token=stored-refresh-token'), { response: { status: 503 } }));
+      await expect(accountsService.deleteAccount('a@empresa.com')).resolves.toEqual({ googleRevoked: false });
+      expect(mockedPrisma.gmailAccount.delete).toHaveBeenCalled();
+      expect(JSON.stringify(log.mock.calls)).not.toContain('stored-refresh-token');
+      log.mockRestore();
     });
   });
 

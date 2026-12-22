@@ -212,7 +212,7 @@ describe('Authentication and security hardening', () => {
       ['accountEmail is not an email', { accountEmail: 'nope', sinceDate: '2026-06-01' }],
       ['sinceDate is not a date', { accountEmail: 'a@empresa.com', sinceDate: 'ayer' }],
       ['supplierEmails contains an invalid email', { accountEmail: 'a@empresa.com', sinceDate: '2026-06-01', supplierEmails: ['ok@x.com', 'bad'] }],
-      ['q is too long', { accountEmail: 'a@empresa.com', q: 'x'.repeat(1001) }],
+      ['q is not supported', { accountEmail: 'a@empresa.com', q: 'in:inbox' }],
     ])('returns 400 when %s', async (_label, body) => {
       const response = await scan('master-key', body);
       expect(response.status).toBe(400);

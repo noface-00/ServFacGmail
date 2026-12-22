@@ -58,6 +58,8 @@ model ProcessedMessage {
   facturas      Json
   /// Deterministic failures only (no text, missing fields, invalid XML); transient Gmail errors are never cached
   fallidas      Json
+  /// Real sender (or recipients, when sent), checked against each request's authorized list
+  addresses     String[]     @default([])
   processedAt   DateTime     @default(now())
   account       GmailAccount @relation(fields: [accountEmail], references: [email], onDelete: Cascade)
 

@@ -7,6 +7,7 @@ import {
   InvoiceCache,
   MAX_ZIP_ENTRIES,
   dedupeInvoices,
+  headerAddresses,
   normalizeDate,
   readZipInvoiceFiles,
 } from '../scanner.service.js';
@@ -659,7 +660,7 @@ describe('ScannerService', () => {
 
       expect(mockList).toHaveBeenCalledWith(expect.objectContaining({
         userId: 'me',
-        q: '((from:a@test.com OR from:b@test.com) OR (to:a@test.com OR to:b@test.com)) has:attachment {filename:pdf filename:xml filename:zip} after:2026/06/01',
+        q: '(from:a@test.com OR from:b@test.com) has:attachment {filename:pdf filename:xml filename:zip} after:2026/06/01',
       }));
     });
 
@@ -684,6 +685,43 @@ describe('ScannerService', () => {
       expect(mockList).toHaveBeenCalledWith(expect.objectContaining({
         q: expect.stringContaining(expectedAfter),
       }));
+    });
+
+    test('does not download, report or cache a message from an unauthorized sender', async () => {
+      const cache = { getMany: jest.fn().mockResolvedValue(new Map()), saveMany: jest.fn() };
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from('<DTE/>'));
+
+      // Gmail returned it, but supplier@example.com is not on this request's list.
+      const result = await new ScannerService(cache).scan({
+        ...defaultScanRequest,
+        supplierEmails: ['otra@empresa.com'],
+        accountEmail: 'compras@empresa.com',
+      });
+
+      expect(result).toMatchObject({ facturas: [], fallidas: [] });
+      expect(mockAttachmentsGet).not.toHaveBeenCalled();
+      expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('compares the authorized senders ignoring case', async () => {
+      setupGmailAttachmentMock('factura.pdf', 'application/pdf', Buffer.from('%PDF-1.4'));
+      mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT);
+
+      const { facturas } = await scannerService.scan({ ...defaultScanRequest, supplierEmails: ['Supplier@Example.com'] });
+
+      expect(facturas).toHaveLength(1);
+    });
+
+    test.each([
+      ['Supplier <Supplier@Example.com>', ['supplier@example.com']],
+      ['"supplier@example.com" <evil@x.com>', ['evil@x.com']],
+      ['"<supplier@example.com>" <evil@x.com>', ['evil@x.com']],
+      ['<supplier@example.com> <evil@x.com>', ['evil@x.com']],
+      ['Otro (ventas, supplier@example.com, x) <evil@x.com>', ['evil@x.com']],
+      ['"Perez, Ana" <a@x.com>, b@x.com', ['a@x.com', 'b@x.com']],
+      ['', []],
+    ])('headerAddresses(%s)', (value, expected) => {
+      expect(headerAddresses(value)).toEqual(expected);
     });
 
     test('should return empty list if supplierEmails is empty', async () => {
@@ -917,6 +955,7 @@ describe('ScannerService', () => {
       expect(mockGet).toHaveBeenCalledWith({
         userId: 'me',
         id: 'msg-123',
+        fields: expect.stringContaining('body/attachmentId'),
       });
       expect(mockAttachmentsGet).toHaveBeenCalledWith({
         userId: 'me',
@@ -1210,7 +1249,7 @@ describe('ScannerService', () => {
   describe('scanSent', () => {
     const defaultScanSentRequest: ScanSentRequest = {
       authClient: {} as any,
-      clientEmails: ['client@example.com'],
+      clientEmails: ['client@example.com', 'cliente@test.com'],
       sinceDate: '2026-06-01T00:00:00.000Z',
       accountEmail: 'me@myaccount.com',
     };
@@ -1267,19 +1306,23 @@ describe('ScannerService', () => {
         expect(mockList).not.toHaveBeenCalled();
       });
 
-      test('should use req.q as-is without injecting in:sent automatically', async () => {
-        mockList.mockResolvedValue({ data: { messages: [] } });
+      test('does not download attachments of a message sent to an unauthorized recipient', async () => {
+        setupGmailAttachmentMock('factura.pdf', 'application/pdf', Buffer.from('%PDF-1.4'));
+        mockGet.mockResolvedValue({
+          data: {
+            id: 'msg-123',
+            payload: {
+              headers: [{ name: 'To', value: '"client@example.com" <otro@test.com>' }],
+              parts: [{ filename: 'factura.pdf', body: { attachmentId: 'att-555' } }],
+            },
+          },
+        });
 
-        const request: ScanSentRequest = {
-          ...defaultScanSentRequest,
-          q: 'custom raw query',
-        };
+        const { facturas, fallidas } = await scannerService.scanSent(defaultScanSentRequest);
 
-        await scannerService.scanSent(request);
-
-        expect(mockList).toHaveBeenCalledWith(expect.objectContaining({
-          q: 'custom raw query',
-        }));
+        expect(facturas).toEqual([]);
+        expect(fallidas).toEqual([]);
+        expect(mockAttachmentsGet).not.toHaveBeenCalled();
       });
     });
 
@@ -1535,7 +1578,7 @@ describe('ScannerService', () => {
 
     test('answers cached messages without calling Gmail for them', async () => {
       const cachedInvoice = { messageId: 'msg-123', origen: 'xml', supplierRuc: '1790012345001', total: 10 };
-      const cache = makeCache({ 'msg-123': { facturas: [cachedInvoice], fallidas: [] } });
+      const cache = makeCache({ 'msg-123': { facturas: [cachedInvoice], fallidas: [], addresses: ['supplier@example.com'] } });
       const service = new ScannerService(cache);
       mockList.mockResolvedValue({ data: { messages: [{ id: 'msg-123' }] } });
 
@@ -1550,6 +1593,28 @@ describe('ScannerService', () => {
       expect(cache.saveMany).not.toHaveBeenCalled();
     });
 
+    test('does not return a cached invoice whose sender is not authorized in this request', async () => {
+      const cache = makeCache({ 'msg-123': { facturas: [{ total: 10 }], fallidas: [], addresses: ['supplier@example.com'] } });
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+
+      const result = await new ScannerService(cache).scan({
+        ...defaultScanRequest,
+        supplierEmails: ['otra@empresa.com'],
+        accountEmail: 'compras@empresa.com',
+      });
+
+      expect(result).toMatchObject({ facturas: [], cached: 0 });
+      expect(mockAttachmentsGet).not.toHaveBeenCalled();
+    });
+
+    test('never asks Gmail for the text of the email', async () => {
+      setupGmailAttachmentMock('dte.xml', 'text/xml', Buffer.from(DTE_WITH_FOLIO));
+      await scannerService.scan(defaultScanRequest);
+      const { fields } = mockGet.mock.calls[0][0];
+      expect(fields).toContain('parts(filename,mimeType,body/attachmentId');
+      expect(fields).not.toMatch(/parts(?!\()|body(?!\/attachmentId)/);
+    });
+
     test('saves newly processed messages, including deterministic failures', async () => {
       const cache = makeCache();
       const service = new ScannerService(cache);
@@ -1560,7 +1625,7 @@ describe('ScannerService', () => {
       expect(result.facturas).toHaveLength(1);
       expect(result.cached).toBe(0);
       expect(cache.saveMany).toHaveBeenCalledWith('compras@empresa.com', 'received', [
-        { messageId: 'msg-123', result: { facturas: result.facturas, fallidas: [] } },
+        { messageId: 'msg-123', result: { facturas: result.facturas, fallidas: [], addresses: ['supplier@example.com'] } },
       ]);
     });
 
@@ -1575,6 +1640,22 @@ describe('ScannerService', () => {
       expect(result.fallidas).toEqual([expect.objectContaining({ filename: 'slow.pdf', error: expect.stringContaining('took over') })]);
       expect(result.resumen.fallidasPorTipo).toEqual({ pdfDemasiadoGrande: 1 });
       expect(cache.saveMany).not.toHaveBeenCalled();
+    });
+
+    test('saves a partly failed message as partial, so its invoice can be downloaded', async () => {
+      const cache = makeCache();
+      const service = new ScannerService(cache);
+      setupGmailAttachmentMock('a.pdf', 'application/pdf', Buffer.from('%PDF-1.4'));
+      const { data } = await mockGet();
+      data.payload.parts.push({ filename: 'b.pdf', mimeType: 'application/pdf', body: { attachmentId: 'att-b' } });
+      mockExtractPdfText.mockResolvedValueOnce(PDF_INVOICE_TEXT).mockRejectedValueOnce(new PdfTimeoutError());
+
+      const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
+
+      expect(result.facturas).toHaveLength(1);
+      expect(cache.saveMany).toHaveBeenCalledWith('compras@empresa.com', 'received', [
+        expect.objectContaining({ messageId: 'msg-123', partial: true }),
+      ]);
     });
 
     test('still caches a PDF rejected for its size (deterministic)', async () => {
