@@ -1,5 +1,5 @@
 import { Request, Response } from 'express';
-import { ScannerService, ScanRequest, ScanSentRequest, ScanResult } from './scanner.service.js';
+import { ScannerService, PdfNotFoundError, ScanRequest, ScanSentRequest, ScanResult } from './scanner.service.js';
 import { AccountsService, AccountNotFoundError } from './accounts.service.js';
 import { InvoiceCacheService } from './invoice-cache.service.js';
 import { GmailReauthRequiredError } from './gmail.util.js';
@@ -17,6 +17,13 @@ function sendError(res: Response, error: any, userMessage: string, logLabel: str
     // Google revoked or expired the refresh token: the account must be connected again.
     res.status(409).json({
       userMessage: 'La autorización de Gmail expiró o fue revocada. Vuelva a conectar la cuenta mediante /auth/google/login.',
+      technicalError: error.message,
+    });
+    return;
+  }
+  if (error instanceof PdfNotFoundError) {
+    res.status(404).json({
+      userMessage: 'No se encontró el PDF de esa factura. Si el correo tiene varios, indique su nombre en filename.',
       technicalError: error.message,
     });
     return;

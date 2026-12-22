@@ -19,9 +19,14 @@ const emailList = z.unknown().superRefine((value, ctx) => {
     }
   });
 });
+/** `Date.parse` turns 2025-02-30 into March 2, which would scan another period. */
+const isRealDay = (value: string): boolean => {
+  const [, year, month, day] = value.match(/^\s*(\d{4})[-/](\d{1,2})[-/](\d{1,2})/) ?? [];
+  return !day || new Date(Date.UTC(+year, +month - 1, +day)).getUTCDate() === +day;
+};
 const isoDate = z
   .string()
-  .refine((value) => value === '' || !Number.isNaN(Date.parse(value)), { message: 'must be a valid date' });
+  .refine((value) => value === '' || (!Number.isNaN(Date.parse(value)) && isRealDay(value)), { message: 'must be a valid date' });
 
 // Missing/empty required fields keep the historical messages (the controllers own those 400s
 // and their Spanish userMessage). zod only rejects values that are present but malformed.

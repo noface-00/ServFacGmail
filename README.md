@@ -230,8 +230,11 @@ Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `su
 * **Calidad y eficiencia del escaneo** (igual en `/scan-sent`):
   * **Caché:** cada mensaje ya procesado se guarda en PostgreSQL (`ProcessedMessage`, por cuenta y dirección). En un reescaneo solo se descargan los mensajes nuevos; `cached` dice cuántos vinieron de la caché. Los fallos transitorios de Gmail no se guardan, así que esos mensajes se reintentan en el siguiente escaneo. Al desconectar la cuenta, su caché se borra.
   * **Duplicados:** la misma factura en varios correos (reenvíos, o suelta y dentro de un ZIP) se devuelve una sola vez, por `claveAcceso` o por `supplierRuc` + `numeroFactura`; si hay lectura XML y PDF, gana la del XML. `resumen.duplicados` cuenta las descartadas.
-  * **`resumen`:** facturas leídas del XML frente al PDF, cuántas tienen `needsReview` y las `fallidas` agrupadas por tipo (`pdfSinTexto`, `pdfSinCampos`, `pdfDemasiadoGrande`, `pdfIlegible`, `xmlInvalido`, `zipInvalido`, `gmail`, `otro`).
-  * **`tipoDocumento`:** solo en resultados XML: `"factura"` o `"notaCredito"` (UBL `CreditNote`, SRI `notaCredito`, DTE 61, CFDI tipo `E`). El total de una nota de crédito viene en positivo: hay que restarlo, no sumarlo.
+  * **`resumen`:** facturas leídas del XML frente al PDF, cuántas tienen `needsReview` y las `fallidas` agrupadas por tipo (`noEsFactura`, `pdfSinTexto`, `pdfSinCampos`, `pdfDemasiadoGrande`, `pdfIlegible`, `xmlInvalido`, `zipInvalido`, `gmail`, `otro`).
+  * **Solo facturas:** las retenciones, guías, notas de débito, pagos y otros documentos que no son facturas ni notas de crédito van a `fallidas` con el error `Document is not an invoice: <tipo>`.
+  * **Varias facturas en un correo:** el PDF de un XML ya leído se omite; los demás PDF se leen por si son otras facturas.
+  * **Importes en cero:** se devuelven como `0`; un importe que el documento no trae se omite.
+  * **`tipoDocumento`:** en resultados XML y en PDF de Ecuador con clave de acceso: `"factura"` o `"notaCredito"` (UBL `CreditNote`, SRI `notaCredito`, DTE 61, CFDI tipo `E`). El total de una nota de crédito viene en positivo: hay que restarlo, no sumarlo.
   * **`claveAcceso`:** ya no se rellena con el `messageId` cuando el documento no trae clave. Para identificar el origen de una factura usa `messageId` + `attachmentId`.
   * **Conexión con Gmail:** los mensajes se procesan en paralelo (`SCAN_CONCURRENCY`, por defecto 8) y las llamadas reintentan con backoff ante `429`/`5xx` y cortes de red. Si Google revocó la autorización (`invalid_grant`), responde **`409`** pidiendo volver a conectar la cuenta.
   * **Límites de PDF/ZIP:** un PDF de más de `MAX_PDF_BYTES` (15 MB) o que tarde más de `PDF_PARSE_TIMEOUT_MS` (10 s) va a `fallidas`; de un PDF de más de `MAX_PDF_PAGES` (6) páginas solo se leen las 2 primeras y las 2 últimas. Un ZIP con más de `MAX_ZIP_ENTRIES` (50) archivos o más de `MAX_ZIP_UNCOMPRESSED_BYTES` (30 MB) descomprimidos va a `fallidas`.
@@ -289,7 +292,7 @@ Descarga el archivo PDF binario correspondiente a un adjunto de factura en Gmail
   * `messageId` (string, requerido): ID del mensaje de Gmail.
   * `attachmentId` (string, requerido): ID del archivo adjunto en Gmail.
   * `accountEmail` (string, requerido): Email de una cuenta de Gmail ya conectada.
-  * `filename` (string, opcional): Nombre específico del archivo PDF dentro del archivo ZIP (si hay varios). Si se omite, se tomará el primer PDF que se encuentre.
+  * `filename` (string, opcional): Nombre del PDF, o el `filename` que devolvió el escaneo: si es un XML, se entrega el PDF del mismo nombre o el único que haya. Si hay varios y ninguno coincide, responde `404`. Si se omite, se tomará el primer PDF que se encuentre.
 
 * **Ejemplo de uso con cURL (`GET`):**
   ```bash

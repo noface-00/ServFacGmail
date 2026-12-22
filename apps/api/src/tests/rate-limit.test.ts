@@ -8,6 +8,7 @@ jest.mock('../prisma.js', () => ({
   prisma: { auditLog: { create: jest.fn().mockResolvedValue({}) } },
 }));
 jest.mock('../scanner.service.js', () => ({
+  ...jest.requireActual('../scanner.service.js'),
   ScannerService: jest.fn().mockImplementation(() => ({
     scan: jest.fn().mockResolvedValue({ facturas: [], fallidas: [], truncated: false }),
   })),

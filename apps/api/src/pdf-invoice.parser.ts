@@ -360,8 +360,21 @@ function rideItems(lines: string[]): ParsedItem[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+/** A tax document that is not an invoice or credit note (withholding, delivery note, payment…). */
+export class UnsupportedDocumentError extends Error {
+  constructor(readonly documentType: string) {
+    super(`Unsupported document type: ${documentType}`);
+    this.name = 'UnsupportedDocumentError';
+  }
+}
+
+/** SRI document codes (`codDoc`, digits 9-10 of the clave de acceso) that are not invoices. */
+export const SRI_NOT_INVOICE: Record<string, string> = { '05': 'notaDebito', '06': 'guiaRemision', '07': 'comprobanteRetencion' };
+
 function parseEcuadorRide(text: string, lines: string[]): ParsedInvoiceData {
   const claveAcceso = findClaveAcceso(text);
+  const codDoc = claveAcceso?.slice(8, 10);
+  if (codDoc && SRI_NOT_INVOICE[codDoc]) throw new UnsupportedDocumentError(SRI_NOT_INVOICE[codDoc]);
 
   let supplierRuc = text.match(/R\.?\s*U\.?\s*C\.?\s*[:.]?\s*(\d{13})\b/i)?.[1];
   let numeroFactura = text.match(/\b(\d{3})-(\d{3})-(\d{9})\b/)?.[0];
@@ -380,6 +393,7 @@ function parseEcuadorRide(text: string, lines: string[]): ParsedInvoiceData {
   const total = amountByLabels(lines, [/VALOR\s+TOTAL/i, /IMPORTE\s+TOTAL/i, /TOTAL\s+A\s+PAGAR/i], '.');
 
   return {
+    tipoDocumento: codDoc === '01' ? 'factura' : codDoc === '04' ? 'notaCredito' : undefined,
     claveAcceso,
     supplierRuc,
     supplierName: rideSupplierName(lines),
@@ -397,17 +411,25 @@ function parseEcuadorRide(text: string, lines: string[]): ParsedInvoiceData {
 // Generic / international commercial invoices
 // ---------------------------------------------------------------------------
 
-const TOTAL_LABELS: RegExp[] = [
-  /价税合计/,
-  /\bgrand\s+total\b/i,
-  /\b(?:total|amount|balance)\s+(?:amount\s+)?due\b/i,
+const GRAND_TOTAL_LABELS: RegExp[] = [/价税合计/, /\bgrand\s+total\b/i];
+const DUE_LABEL = /\b(?:total|amount)\s+(?:amount\s+)?due\b/i;
+const BALANCE_LABEL = /\bbalance\s+(?:amount\s+)?due\b/i;
+const INVOICED_LABELS: RegExp[] = [
   /\binvoice\s+(?:total|amount)\b/i,
   /\btotal\s+amount\b/i,
   /\bgesamt(?:betrag|summe)\b|\brechnungsbetrag\b/i,
   /\btotal\s+TTC\b|\bnet\s+[àa]\s+payer\b/i,
   /\btotal\s+a\s+pagar\b|\bimporte\s+total\b/i,
-  /(?<!sub[\s-]?)\btotal\b(?!\s*(?:tax|vat|iva|gst|ht\b|net|excl|before|qty|quantity|items?|pcs|units?|discount|weight|cartons?|packages?|cbm|volume))/i,
 ];
+const PLAIN_TOTAL_LABEL =
+  /(?<!sub[\s-]?)\btotal\b(?!\s*(?:tax|vat|iva|gst|ht\b|net|excl|before|qty|quantity|items?|pcs|units?|discount|weight|cartons?|packages?|cbm|volume))/i;
+const PARTLY_PAID_RE = /\b(?:amount\s+paid|payments?\s+(?:received|made|applied)|deposit\s+(?:paid|received)|less\s+(?:payments?|deposit))\b/i;
+
+/** Once part of the invoice is paid, what is due is no longer the invoice total. */
+const totalLabels = (text: string): RegExp[] =>
+  PARTLY_PAID_RE.test(text)
+    ? [...GRAND_TOTAL_LABELS, ...INVOICED_LABELS, PLAIN_TOTAL_LABEL, DUE_LABEL, BALANCE_LABEL]
+    : [...GRAND_TOTAL_LABELS, DUE_LABEL, ...INVOICED_LABELS, BALANCE_LABEL, PLAIN_TOTAL_LABEL];
 
 const SUBTOTAL_LABELS: RegExp[] = [
   /\bsub[\s-]?total\b/i,
@@ -508,7 +530,7 @@ function parseGeneric(text: string, lines: string[]): ParsedInvoiceData {
     fechaEmision,
     subtotal: amountByLabels(lines, SUBTOTAL_LABELS),
     iva: amountByLabels(lines, TAX_LABELS),
-    total: amountByLabels(lines, TOTAL_LABELS),
+    total: amountByLabels(lines, totalLabels(text)),
     moneda,
   };
 }
