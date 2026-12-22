@@ -153,7 +153,7 @@ Medidas adicionales:
 * **Helmet**: encabezados de seguridad HTTP.
 * **CORS**: cerrado por defecto; se habilitan orígenes con `CORS_ORIGINS`.
 * **Rate limiting**: por IP a nivel global (`RATE_LIMIT_GLOBAL`) y por API key en `/scan`, `/scan-sent` y `/download-pdf` (`RATE_LIMIT_SCAN`). Responde `429`. Requiere `TRUST_PROXY` correcto detrás de un proxy.
-* **Validación de entrada** (zod): emails, fechas y `q` malformados responden `400`.
+* **Validación de entrada** (zod): emails y fechas malformados responden `400`. La búsqueda libre de Gmail (`q`) ya no se admite y también responde `400`.
 * **Auditoría**: cada petición autenticada se registra en la tabla `AuditLog` (clave, ruta, cuenta, estado, IP y `correlationId`). Nunca se guardan cuerpos, tokens ni claves.
 * **Correlation ID**: envía `x-correlation-id: <id>` (letras, números y `._:-`, hasta 128 caracteres) para seguir una petición entre servicios. Si no llega o no es válido, el servicio genera un UUID. El id se devuelve en el encabezado `x-correlation-id` de la respuesta, va al inicio de cada línea de log de esa petición (`[id] …`) y se guarda en `AuditLog`.
 
@@ -177,13 +177,13 @@ Verifica el estado de salud y disponibilidad del servicio (no requiere API Key).
 ---
 
 ### 2. `POST /scan`
-Busca correos de proveedores y clientes autorizados en Gmail (tanto recibidos como enviados a las direcciones especificadas), descarga los archivos adjuntos (XML/ZIP/PDF) y extrae la información estructurada de las facturas. La cuenta de Gmail a usar debe estar previamente conectada (ver [Conexión de cuentas de Gmail (OAuth)](#conexión-de-cuentas-de-gmail-oauth)); el servicio resuelve y renueva internamente sus tokens.
+Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `supplierEmails`. Antes de descargar nada comprueba que el remitente real esté en esa lista; después descarga los archivos adjuntos (XML/ZIP/PDF) y extrae la información estructurada de las facturas. La cuenta de Gmail a usar debe estar previamente conectada (ver [Conexión de cuentas de Gmail (OAuth)](#conexión-de-cuentas-de-gmail-oauth)); el servicio resuelve y renueva internamente sus tokens.
 
 * **Request Body (JSON):**
   ```json
   {
     "accountEmail": "compras@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "supplierEmails": ["proveedor1@mail.com", "proveedor2@mail.com"], // Opcional (direcciones de correo a escanear en los campos 'from' o 'to'; por defecto toma de SUPPLIER_EMAILS en .env)
+    "supplierEmails": ["proveedor1@mail.com", "proveedor2@mail.com"], // Requerido: remitentes autorizados. No hay lista global por defecto
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
   ```
@@ -245,7 +245,7 @@ Busca en los correos **enviados** (carpeta Enviados) desde la cuenta de Gmail co
   ```json
   {
     "accountEmail": "ventas@empresa.com", // Requerido: email de una cuenta de Gmail ya conectada
-    "clientEmails": ["cliente1@mail.com", "cliente2@mail.com"], // Opcional (direcciones de correo destinatarias a filtrar con 'to:'; por defecto toma de CLIENT_EMAILS en .env)
+    "clientEmails": ["cliente1@mail.com", "cliente2@mail.com"], // Requerido: destinatarios autorizados. No hay lista global por defecto
     "sinceDate": "2026-06-01T00:00:00.000Z" // Requerido (ISO string o fecha para búsqueda)
   }
   ```
@@ -283,7 +283,7 @@ Busca en los correos **enviados** (carpeta Enviados) desde la cuenta de Gmail co
 ---
 
 ### 4. `GET /download-pdf` y `POST /download-pdf`
-Descarga el archivo PDF binario correspondiente a un adjunto de factura en Gmail. Si el adjunto está comprimido dentro de un archivo `.zip`, el endpoint lo descomprimirá automáticamente en memoria y extraerá el PDF.
+Descarga el archivo PDF binario correspondiente a un adjunto de factura en Gmail. Si el adjunto está comprimido dentro de un archivo `.zip`, el endpoint lo descomprimirá automáticamente en memoria y extraerá el PDF. Solo sirve mensajes en los que un escaneo previo de esa cuenta encontró una factura; para cualquier otro responde `404`.
 
 * **Parámetros (enviados como Query Params en `GET` o en el cuerpo JSON en `POST`):**
   * `messageId` (string, requerido): ID del mensaje de Gmail.
@@ -357,13 +357,13 @@ Lista las cuentas de Gmail conectadas (nunca expone tokens). Requiere `x-api-key
   ```
 
 ### 8. `DELETE /accounts/:email`
-Desconecta una cuenta de Gmail: elimina sus tokens y, en cascada, la caché de facturas extraídas (`ProcessedMessage`). Requiere la clave maestra.
+Desconecta una cuenta de Gmail: retira el permiso en Google, elimina sus tokens y la caché de facturas extraídas (`ProcessedMessage`), y quita la cuenta de las API keys (una clave que se queda sin cuentas se revoca). Requiere la clave maestra.
 
 * **Respuesta (`200 OK`):**
   ```json
-  { "userMessage": "Cuenta desconectada correctamente.", "email": "compras@empresa.com" }
+  { "userMessage": "Cuenta desconectada correctamente.", "email": "compras@empresa.com", "googleRevoked": true }
   ```
-  Responde `404` si la cuenta indicada no está conectada.
+  Si Google no confirma la retirada, los datos se borran igual y `googleRevoked` es `false`. Responde `404` si la cuenta indicada no está conectada.
 
 ### Páginas públicas (`/`, `/privacidad`, `/terminos`)
 Las sirve el propio servicio desde `apps/api/public/`, sin `x-api-key`. Son las páginas de inicio, política de privacidad y términos que Google exige en la pantalla de consentimiento. Si cambia lo que el servicio lee o guarda de Gmail, hay que actualizar `privacidad.html` en el mismo cambio, porque Google la contrasta con el uso real del permiso.
@@ -450,8 +450,6 @@ Este servicio está totalmente preparado para ser desplegado en **Dokploy** (una
      * `GOOGLE_REDIRECT_URI`: URL pública y exacta de `/auth/google/callback` (ej. `https://tu-dominio.com/auth/google/callback`), registrada también en Google Cloud Console.
      * `DATABASE_URL`: Cadena de conexión a la instancia de PostgreSQL donde se persisten las cuentas conectadas.
      * `TOKEN_ENCRYPTION_KEY`: Clave de 32 bytes en hex (`openssl rand -hex 32`) para cifrar los tokens en la base de datos.
-     * `SUPPLIER_EMAILS`: (Opcional) Emails de proveedores autorizados por defecto (usado por `/scan`).
-     * `CLIENT_EMAILS`: (Opcional) Emails de clientes autorizados por defecto (usado por `/scan-sent`).
 
    Al arrancar, el contenedor aplica automáticamente las migraciones pendientes de Prisma (`prisma migrate deploy`) antes de iniciar el servidor.
 

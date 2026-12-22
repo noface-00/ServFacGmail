@@ -22,12 +22,13 @@ export class InvoiceCacheService implements InvoiceCache {
 
     const rows = await prisma.processedMessage.findMany({
       where: { accountEmail, direction, parserVersion: PARSER_VERSION, messageId: { in: messageIds } },
-      select: { messageId: true, facturas: true, fallidas: true },
+      select: { messageId: true, facturas: true, fallidas: true, addresses: true },
     });
     for (const row of rows) {
       result.set(row.messageId, {
         facturas: row.facturas as unknown as ProcessedMessageResult['facturas'],
         fallidas: row.fallidas as unknown as ProcessedMessageResult['fallidas'],
+        addresses: row.addresses,
       });
     }
     return result;
@@ -36,16 +37,18 @@ export class InvoiceCacheService implements InvoiceCache {
   public async saveMany(
     accountEmail: string,
     direction: ScanDirection,
-    entries: { messageId: string; result: ProcessedMessageResult }[],
+    entries: { messageId: string; result: ProcessedMessageResult; partial?: true }[],
   ): Promise<void> {
     if (entries.length === 0) return;
     // Rows from an older parser version are replaced, so upsert instead of createMany.
     await prisma.$transaction(
-      entries.map(({ messageId, result }) => {
+      entries.map(({ messageId, result, partial }) => {
         const data = {
-          parserVersion: PARSER_VERSION,
+          // Version 0 is never read back by getMany, so a partial message is scanned again.
+          parserVersion: partial ? 0 : PARSER_VERSION,
           facturas: result.facturas as unknown as Prisma.InputJsonValue,
           fallidas: result.fallidas as unknown as Prisma.InputJsonValue,
+          addresses: result.addresses,
           processedAt: new Date(),
         };
         return prisma.processedMessage.upsert({
@@ -55,5 +58,14 @@ export class InvoiceCacheService implements InvoiceCache {
         });
       }),
     );
+  }
+
+  /** True when a scan of this account (with any parser version) found an invoice in the message. */
+  public async hasInvoice(accountEmail: string, messageId: string): Promise<boolean> {
+    const row = await prisma.processedMessage.findFirst({
+      where: { accountEmail, messageId, facturas: { not: [] } },
+      select: { messageId: true },
+    });
+    return row !== null;
   }
 }

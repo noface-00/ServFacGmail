@@ -92,8 +92,14 @@ export class AccountsController {
   public remove = async (req: Request, res: Response): Promise<void> => {
     const { email } = req.params;
     try {
-      await this.accountsService.deleteAccount(email);
-      res.status(200).json({ userMessage: 'Cuenta desconectada correctamente.', email });
+      const { googleRevoked } = await this.accountsService.deleteAccount(email);
+      res.status(200).json({
+        userMessage: googleRevoked
+          ? 'Cuenta desconectada correctamente.'
+          : 'Cuenta desconectada y datos borrados, pero Google no confirmó la retirada del permiso. Quítelo en https://myaccount.google.com/permissions.',
+        email,
+        googleRevoked,
+      });
     } catch (error: any) {
       if (error instanceof AccountNotFoundError) {
         res.status(404).json({

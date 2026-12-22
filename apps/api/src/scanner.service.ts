@@ -13,18 +13,18 @@ import { GmailReauthRequiredError, isRetryableGmailError, mapWithConcurrency, po
 
 export interface ScanRequest {
   authClient: Auth.OAuth2Client;
+  /** Authorized senders: only mail sent by one of these addresses is read. */
   supplierEmails?: string[];
   sinceDate?: string; // ISO date string
-  q?: string;
   /** Enables the processed-message cache when the service has one. */
   accountEmail?: string;
 }
 
 export interface ScanSentRequest {
   authClient: Auth.OAuth2Client;
+  /** Authorized recipients: only mail sent to one of these addresses is read. */
   clientEmails?: string[];
   sinceDate?: string; // ISO date string
-  q?: string;
   accountEmail?: string;
 }
 
@@ -100,6 +100,8 @@ export interface ScanResult {
 export interface ProcessedMessageResult {
   facturas: ParsedInvoiceData[];
   fallidas: FailedInvoice[];
+  /** Real sender (received) or recipients (sent) of the message. */
+  addresses: string[];
 }
 
 interface ProcessedMessage extends ProcessedMessageResult {
@@ -113,7 +115,8 @@ export interface InvoiceCache {
   saveMany(
     accountEmail: string,
     direction: ScanDirection,
-    entries: { messageId: string; result: ProcessedMessageResult }[],
+    /** `partial`: something failed, so keep the invoices for downloads but scan the message again. */
+    entries: { messageId: string; result: ProcessedMessageResult; partial?: true }[],
   ): Promise<void>;
 }
 
@@ -121,12 +124,17 @@ export interface InvoiceCache {
  * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
  * whenever a parser change should be re-applied to messages that were already scanned.
  */
-export const PARSER_VERSION = 2;
+export const PARSER_VERSION = 3;
 
 const MAX_MESSAGES_PER_SCAN = 500;
 
 /** Only what the scan needs from `messages.get` (headers and the attachment tree). */
-const MESSAGE_FIELDS = 'id,payload(headers(name,value),filename,mimeType,body/attachmentId,parts)';
+// The nested parts are spelled out so that Gmail never sends the text of the email (body.data).
+const PART_FIELDS = Array.from({ length: 8 }).reduce<string>(
+  (nested) => `filename,mimeType,body/attachmentId${nested && `,parts(${nested})`}`,
+  '',
+);
+const MESSAGE_FIELDS = `id,payload(headers(name,value),${PART_FIELDS})`;
 
 /** Limits for ZIP attachments, which are decompressed in memory (zip bomb protection). */
 export const MAX_ZIP_ENTRIES = positiveIntFromEnv('MAX_ZIP_ENTRIES', 50);
@@ -201,6 +209,16 @@ export function dedupeInvoices(facturas: ParsedInvoiceData[]): { unique: ParsedI
     if (unique[existing].origen === 'pdf' && inv.origen === 'xml') unique[existing] = inv;
   }
   return { unique, duplicados };
+}
+
+/** Addresses of a From/To/Cc header, ignoring display names (which may contain another address). */
+export function headerAddresses(value: string): string[] {
+  return value
+    .replace(/"(?:[^"\\]|\\.)*"/g, '')
+    .replace(/\([^()]*\)/g, '')
+    .split(',')
+    .map((part) => (part.match(/<([^<>]+)>\s*$/)?.[1] ?? part).trim().toLowerCase())
+    .filter(Boolean);
 }
 
 /** Prefix of the `fallidas` error when Gmail fails to return an attachment's data. */
@@ -623,34 +641,39 @@ export class ScannerService {
   }
 
   public async scan(req: ScanRequest): Promise<ScanResult> {
-    if (!req.q && (!req.supplierEmails || req.supplierEmails.length === 0)) {
+    if (!req.supplierEmails || req.supplierEmails.length === 0) {
       return emptyScanResult();
     }
 
-    let query = req.q || '';
-    if (!query) {
-      // ((from:email1 OR from:email2 ...) OR (to:email1 OR to:email2 ...)) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
-      const fromList = req.supplierEmails!.map((email) => `from:${email}`).join(' OR ');
-      const toList = req.supplierEmails!.map((email) => `to:${email}`).join(' OR ');
-      query = `((${fromList}) OR (${toList})) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
-    }
+    // (from:email1 OR from:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
+    const fromList = req.supplierEmails.map((email) => `from:${email}`).join(' OR ');
+    const query = `(${fromList}) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
 
-    return this.runScan({ authClient: req.authClient, query, direction: 'received', accountEmail: req.accountEmail });
+    return this.runScan({
+      authClient: req.authClient,
+      query,
+      direction: 'received',
+      authorizedEmails: req.supplierEmails,
+      accountEmail: req.accountEmail,
+    });
   }
 
   public async scanSent(req: ScanSentRequest): Promise<ScanResult> {
-    if (!req.q && (!req.clientEmails || req.clientEmails.length === 0)) {
+    if (!req.clientEmails || req.clientEmails.length === 0) {
       return emptyScanResult();
     }
 
-    let query = req.q || '';
-    if (!query) {
-      // in:sent (to:email1 OR to:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
-      const toList = req.clientEmails!.map((email) => `to:${email}`).join(' OR ');
-      query = `in:sent (${toList}) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
-    }
+    // in:sent (to:email1 OR to:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
+    const toList = req.clientEmails.map((email) => `to:${email}`).join(' OR ');
+    const query = `in:sent (${toList}) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
 
-    return this.runScan({ authClient: req.authClient, query, direction: 'sent', accountEmail: req.accountEmail });
+    return this.runScan({
+      authClient: req.authClient,
+      query,
+      direction: 'sent',
+      authorizedEmails: req.clientEmails,
+      accountEmail: req.accountEmail,
+    });
   }
 
   /** Lists the matching messages (paginated, capped at `MAX_MESSAGES_PER_SCAN`). */
@@ -694,10 +717,12 @@ export class ScannerService {
     authClient: Auth.OAuth2Client;
     query: string;
     direction: ScanDirection;
+    authorizedEmails: string[];
     accountEmail?: string;
   }): Promise<ScanResult> {
     const startedAt = Date.now();
     const { authClient, query, direction, accountEmail } = params;
+    const authorized = new Set(params.authorizedEmails.map((email) => email.trim().toLowerCase()));
     const gmail = google.gmail({ version: 'v1', auth: authClient });
 
     console.log(`Searching Gmail${direction === 'sent' ? ' (sent)' : ''} with query: "${query}"`);
@@ -714,6 +739,10 @@ export class ScannerService {
     if (useCache) {
       try {
         cachedResults = await this.cache!.getMany(accountEmail!, direction, ids);
+        // Cached for another request's list: process it again, which checks the address.
+        for (const [id, { addresses }] of cachedResults) {
+          if (!addresses.some((address) => authorized.has(address))) cachedResults.delete(id);
+        }
       } catch (err) {
         console.error('Failed to read the processed-message cache, scanning everything:', err);
       }
@@ -721,16 +750,16 @@ export class ScannerService {
 
     const pending = ids.filter((id) => !cachedResults.has(id));
     const processed = await mapWithConcurrency(pending, SCAN_CONCURRENCY, (id) =>
-      this.processMessage(gmail, id, direction, accountEmail),
+      this.processMessage(gmail, id, direction, authorized, accountEmail),
     );
     const processedById = new Map(pending.map((id, i) => [id, processed[i]]));
 
     if (useCache) {
       const toSave = pending
-        .filter((id) => processedById.get(id)!.cacheable)
+        .filter((id) => processedById.get(id)!.cacheable || processedById.get(id)!.facturas.length > 0)
         .map((id) => {
-          const { facturas, fallidas } = processedById.get(id)!;
-          return { messageId: id, result: { facturas, fallidas } };
+          const { facturas, fallidas, addresses, cacheable } = processedById.get(id)!;
+          return { messageId: id, result: { facturas, fallidas, addresses }, ...(cacheable ? {} : { partial: true as const }) };
         });
       if (toSave.length > 0) {
         try {
@@ -770,6 +799,7 @@ export class ScannerService {
     gmail: gmail_v1.Gmail,
     messageId: string,
     direction: ScanDirection,
+    authorized: Set<string>,
     accountEmail?: string,
   ): Promise<ProcessedMessage> {
     const messageInvoices: ParsedInvoiceData[] = [];
@@ -802,13 +832,19 @@ export class ScannerService {
       const headers = msg.data.payload?.headers || [];
       // Received: the sender is the From address. Sent: the account sent it and the
       // recipient is the (first) To address.
-      const headerEmail = (name: string) => {
-        const value = headers.find((h) => h.name?.toLowerCase() === name)?.value || '';
-        const match = value.match(/<([^>]+)>/);
-        return match ? match[1].trim().toLowerCase() : value.trim().toLowerCase();
-      };
-      const senderEmail = direction === 'sent' ? accountEmail : headerEmail('from');
-      const recipientEmail = direction === 'sent' ? headerEmail('to') : undefined;
+      const addressesOf = (...names: string[]) =>
+        headers.filter((h) => names.includes(h.name?.toLowerCase() || '')).flatMap((h) => headerAddresses(h.value || ''));
+
+      // Gmail's from:/to: also match display names and similar addresses, so check the real one
+      // before downloading anything. Not cached: another request may authorize this address.
+      const counterparts = direction === 'sent' ? addressesOf('to', 'cc', 'bcc') : addressesOf('from');
+      if (!counterparts.some((address) => authorized.has(address))) {
+        console.log(`Skipping message ${messageId}: its ${direction === 'sent' ? 'recipient' : 'sender'} is not authorized`);
+        return { facturas: [], fallidas: [], addresses: counterparts, cacheable: false };
+      }
+
+      const senderEmail = direction === 'sent' ? accountEmail : counterparts[0];
+      const recipientEmail = direction === 'sent' ? counterparts[0] : undefined;
       const meta = { senderEmail, recipientEmail };
       const tag = (data: ParsedInvoiceData, attachmentId: string, filename: string) => {
         data.messageId = messageId;
@@ -843,7 +879,7 @@ export class ScannerService {
         collectAttachments([msg.data.payload]);
       }
 
-      if (attachments.length === 0) return { facturas: [], fallidas: [], cacheable };
+      if (attachments.length === 0) return { facturas: [], fallidas: [], addresses: counterparts, cacheable };
 
       let hasSuccessfulXml = false;
       const byExt = (ext: string) => attachments.filter((a) => a.filename.split('.').pop()?.toLowerCase() === ext);
@@ -951,12 +987,13 @@ export class ScannerService {
         }
       }
 
-      return { facturas: messageInvoices, fallidas, cacheable };
+      return { facturas: messageInvoices, fallidas, addresses: counterparts, cacheable };
     } catch (msgError: any) {
       if (msgError instanceof GmailReauthRequiredError) throw msgError;
       console.error(`Failed to retrieve details for message ID ${messageId}:`, msgError);
       return {
         facturas: [],
+        addresses: [],
         fallidas: [{ messageId, error: `Failed to retrieve details: ${msgError.message || String(msgError)}` }],
         cacheable: false,
       };
@@ -1029,7 +1066,7 @@ export class ScannerService {
     const messageId = params.gmailMessageId;
 
     // 1. Fetch message details to find the attachment metadata (filename, mimeType)
-    const msg = await withRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId }));
+    const msg = await withRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId, fields: MESSAGE_FIELDS }));
 
     const allAttachmentParts: any[] = [];
     const collectAttachmentParts = (parts: any[]) => {

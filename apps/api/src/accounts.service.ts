@@ -3,6 +3,7 @@ import { prisma } from './prisma.js';
 import { encrypt, decrypt } from './crypto.util.js';
 import { signState, verifyState } from './oauth-state.js';
 
+const REVOKE_TIMEOUT_MS = 10_000;
 const SCOPES = ['https://www.googleapis.com/auth/gmail.readonly'];
 
 export class AccountNotFoundError extends Error {
@@ -100,14 +101,56 @@ export class AccountsService {
     return accounts.map((a) => ({ email: a.email, connectedAt: a.createdAt, updatedAt: a.updatedAt }));
   }
 
-  public async deleteAccount(email: string): Promise<void> {
+  /**
+   * Removes every access to the account: Google's permission, the stored tokens and invoices, and
+   * the account from the API keys. Google failing does not keep the local data: it is reported.
+   */
+  public async deleteAccount(email: string): Promise<{ googleRevoked: boolean }> {
     email = email.trim().toLowerCase();
+    const account = await prisma.gmailAccount.findUnique({ where: { email } });
+    if (!account) throw new AccountNotFoundError(email);
+
+    const googleRevoked = await this.revokeAtGoogle(account.refreshTokenEnc);
     try {
-      await prisma.gmailAccount.delete({ where: { email } });
+      await prisma.$transaction([
+        // A key left without accounts is revoked, because an empty list means "all accounts".
+        // One statement, so two accounts disconnected at once cannot overwrite each other.
+        prisma.$executeRaw`
+          UPDATE "ApiKey" SET
+            "allowedAccounts" = ARRAY(SELECT a FROM unnest("allowedAccounts") AS a WHERE lower(a) <> ${email}),
+            "revokedAt" = CASE
+              WHEN EXISTS (SELECT 1 FROM unnest("allowedAccounts") AS a WHERE lower(a) <> ${email}) THEN "revokedAt"
+              ELSE COALESCE("revokedAt", now() AT TIME ZONE 'UTC')
+            END
+          WHERE EXISTS (SELECT 1 FROM unnest("allowedAccounts") AS a WHERE lower(a) = ${email})`,
+        prisma.gmailAccount.delete({ where: { email, refreshTokenEnc: account.refreshTokenEnc } }),
+      ]);
+      return { googleRevoked };
     } catch (error: any) {
-      // P2025 = record not found; anything else (DB down, timeout) must surface as a 500.
-      if (error?.code === 'P2025') throw new AccountNotFoundError(email);
+      // P2025 = deleted or reconnected meanwhile (nothing was changed): start over with the current
+      // token. Anything else (DB down, timeout) must surface as a 500.
+      if (error?.code === 'P2025') return this.deleteAccount(email);
       throw error;
+    }
+  }
+
+  /** False when Google could not confirm that the permission was removed. */
+  private async revokeAtGoogle(refreshTokenEnc: string): Promise<boolean> {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Google revoke timed out')), REVOKE_TIMEOUT_MS);
+      });
+      await Promise.race([this.newOAuthClient().revokeToken(decrypt(refreshTokenEnc)), timeout]);
+      return true;
+    } catch (error: any) {
+      // The user already removed the permission, or it expired.
+      if (error?.response?.data?.error === 'invalid_token') return true;
+      // Log only the status: the error object carries the request URL, which contains the token.
+      console.error('Failed to revoke the Google permission:', error?.response?.status ?? error?.code ?? error?.name);
+      return false;
+    } finally {
+      clearTimeout(timer);
     }
   }
 

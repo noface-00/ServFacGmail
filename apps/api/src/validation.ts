@@ -2,7 +2,6 @@ import { Request, Response, NextFunction } from 'express';
 import { z } from 'zod';
 
 const MAX_EMAILS = 200;
-const MAX_QUERY_LENGTH = 1000;
 
 const email = z.string().trim().email().max(254);
 // Empty strings are treated as "not provided" so the controllers keep answering with their own
@@ -29,7 +28,8 @@ const isoDate = z
 const scanBase = {
   accountEmail: optionalEmail,
   sinceDate: isoDate.optional(),
-  q: z.string().max(MAX_QUERY_LENGTH).optional(),
+  // Free-form Gmail searches could read mail outside the authorized addresses.
+  q: z.literal('', { message: 'is not supported, use supplierEmails or clientEmails' }).optional(),
 };
 
 export const scanSchema = z.object({

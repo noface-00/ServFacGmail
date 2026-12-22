@@ -27,7 +27,6 @@ function sendError(res: Response, error: any, userMessage: string, logLabel: str
 
 interface ScanHandlerConfig {
   field: 'supplierEmails' | 'clientEmails';
-  envVar: string;
   /** Spanish noun for the error messages ("proveedores" / "clientes"). */
   who: string;
   /** Log label ("scan" / "sent scan"). */
@@ -39,20 +38,21 @@ interface ScanHandlerConfig {
 export class ScannerController {
   private scannerService: ScannerService;
   private accountsService: AccountsService;
+  private invoiceCache = new InvoiceCacheService();
 
   constructor() {
-    this.scannerService = new ScannerService(new InvoiceCacheService());
+    this.scannerService = new ScannerService(this.invoiceCache);
     this.accountsService = new AccountsService();
   }
 
   private makeScanHandler(config: ScanHandlerConfig) {
-    const { field, envVar, who, label } = config;
+    const { field, who, label } = config;
     return async (req: Request, res: Response): Promise<void> => {
       try {
-        const { sinceDate, q } = req.body;
+        const { sinceDate } = req.body;
         // Lowercase once: the cache rows reference GmailAccount.email, which is stored lowercase.
         const accountEmail = req.body.accountEmail?.trim().toLowerCase();
-        let emails = req.body[field];
+        const emails = req.body[field];
 
         if (!accountEmail) {
           res.status(400).json({
@@ -62,43 +62,36 @@ export class ScannerController {
           return;
         }
 
-        if (!q) {
-          if (!sinceDate) {
-            res.status(400).json({
-              userMessage: 'Fecha de inicio (sinceDate) no proporcionada.',
-              technicalError: 'Missing required parameter: sinceDate is mandatory',
-            });
-            return;
-          }
+        if (!sinceDate) {
+          res.status(400).json({
+            userMessage: 'Fecha de inicio (sinceDate) no proporcionada.',
+            technicalError: 'Missing required parameter: sinceDate is mandatory',
+          });
+          return;
+        }
 
-          if (!emails) {
-            const envEmails = process.env[envVar];
-            if (envEmails) {
-              emails = envEmails.split(',').map((email) => email.trim());
-            } else {
-              res.status(400).json({
-                userMessage: `Lista de correos de ${who} no proporcionada.`,
-                technicalError: `Missing parameter: ${field} must be provided in the body or configured in the environment variable ${envVar}`,
-              });
-              return;
-            }
-          } else if (!Array.isArray(emails)) {
-            res.status(400).json({
-              userMessage: `Lista de correos de ${who} no válida.`,
-              technicalError: `Invalid parameter: ${field} must be an array of strings`,
-            });
-            return;
-          }
+        if (!emails) {
+          res.status(400).json({
+            userMessage: `Lista de correos de ${who} no proporcionada.`,
+            technicalError: `Missing required parameter: ${field} must be provided in the body`,
+          });
+          return;
+        }
+        if (!Array.isArray(emails)) {
+          res.status(400).json({
+            userMessage: `Lista de correos de ${who} no válida.`,
+            technicalError: `Invalid parameter: ${field} must be an array of strings`,
+          });
+          return;
         }
 
         const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
 
-        console.log(`Starting ${label.toLowerCase()}${q ? ` with query "${q}"` : ` for ${emails?.length || 0} ${who}`}...`);
+        console.log(`Starting ${label.toLowerCase()} for ${emails.length} ${who}...`);
         const { facturas, fallidas, truncated, cached, resumen } = await config.run({
           authClient,
           [field]: emails,
           sinceDate,
-          q,
           accountEmail,
         } as ScanRequest & ScanSentRequest);
         console.log(`${label} completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
@@ -112,7 +105,6 @@ export class ScannerController {
 
   public scan = this.makeScanHandler({
     field: 'supplierEmails',
-    envVar: 'SUPPLIER_EMAILS',
     who: 'proveedores',
     label: 'Scan',
     errorMessage: 'Ocurrió un error al escanear la bandeja de entrada. Por favor, intente de nuevo más tarde.',
@@ -121,7 +113,6 @@ export class ScannerController {
 
   public scanSent = this.makeScanHandler({
     field: 'clientEmails',
-    envVar: 'CLIENT_EMAILS',
     who: 'clientes',
     label: 'Sent scan',
     errorMessage: 'Ocurrió un error al escanear los correos enviados. Por favor, intente de nuevo más tarde.',
@@ -150,6 +141,15 @@ export class ScannerController {
       }
 
       const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
+
+      // Only messages where a scan found an invoice: an id alone must not open any other mail.
+      if (!(await this.invoiceCache.hasInvoice(accountEmail.trim().toLowerCase(), messageId))) {
+        res.status(404).json({
+          userMessage: 'No hay una factura escaneada en ese mensaje. Escanee primero los correos de la empresa.',
+          technicalError: 'No scanned invoice found for this messageId and accountEmail',
+        });
+        return;
+      }
 
       console.log(`Downloading PDF for messageId: ${messageId}, attachmentId: ${attachmentId}...`);
       const result = await this.scannerService.downloadInvoicePDF({

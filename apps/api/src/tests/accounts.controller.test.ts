@@ -133,9 +133,18 @@ describe('AccountsController Integration Tests', () => {
     });
 
     test('returns 200 when the account is deleted', async () => {
-      mockDeleteAccount.mockResolvedValue(undefined);
+      mockDeleteAccount.mockResolvedValue({ googleRevoked: true });
       const response = await request(app).delete('/accounts/a@empresa.com').set('x-api-key', 'test-api-key');
       expect(response.status).toBe(200);
+      expect(response.body).toMatchObject({ userMessage: 'Cuenta desconectada correctamente.', googleRevoked: true });
+    });
+
+    test('tells the user when Google did not confirm the revocation', async () => {
+      mockDeleteAccount.mockResolvedValue({ googleRevoked: false });
+      const response = await request(app).delete('/accounts/a@empresa.com').set('x-api-key', 'test-api-key');
+      expect(response.status).toBe(200);
+      expect(response.body.googleRevoked).toBe(false);
+      expect(response.body.userMessage).toContain('https://myaccount.google.com/permissions');
     });
   });
 });

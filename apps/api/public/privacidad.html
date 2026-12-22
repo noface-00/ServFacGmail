@@ -17,7 +17,7 @@
 <body>
   <main>
     <h1>Política de privacidad de FactMail</h1>
-    <p class="meta">Última actualización: 3 de diciembre de 2026</p>
+    <p class="meta">Última actualización: 22 de diciembre de 2026</p>
 
     <p>Esta política explica qué datos trata FactMail cuando conectas tu cuenta de Gmail, para qué los usa, cuánto tiempo los guarda y cómo puedes pedir que se borren. El tratamiento se rige por la Ley Orgánica de Protección de Datos Personales del Ecuador (LOPDP).</p>
 
@@ -29,7 +29,7 @@
     <ul>
       <li><strong>Tu dirección de Gmail</strong>, para identificar la cuenta conectada.</li>
       <li><strong>Los tokens de acceso de Google</strong> que permiten leer la cuenta. Se guardan cifrados (AES-256-GCM).</li>
-      <li><strong>Los correos que coinciden con la búsqueda de facturas</strong>: de ellos solo se usan las direcciones de remitente y destinatario y los adjuntos XML, PDF o ZIP. Gmail entrega el mensaje con el resto de sus cabeceras (como el asunto) y el texto del cuerpo, pero esos datos no se usan ni se guardan.</li>
+      <li><strong>Los correos con facturas de las empresas autorizadas</strong>: los que te envían las direcciones indicadas por el sistema que conectó tu cuenta y, si ese sistema gestiona tus ventas, los que tú envías a los clientes indicados. De ellos solo se usan las direcciones de remitente y destinatario y los adjuntos XML, PDF o ZIP. Gmail entrega también el resto de las cabeceras (como el asunto), que no se usan ni se guardan. El texto del cuerpo no se solicita.</li>
       <li><strong>Los datos extraídos de cada factura</strong>: emisor y su identificación tributaria (RUC/RUT/RFC), número, fecha, subtotal, impuestos, total, moneda, líneas de detalle, nombre del archivo e identificadores del mensaje y del adjunto en Gmail.</li>
       <li><strong>Registros de acceso</strong> a la API: qué sistema llamó, a qué operación, sobre qué cuenta, el resultado y la dirección IP de origen.</li>
     </ul>
@@ -62,7 +62,7 @@
 
     <h2>6. Cuánto tiempo los guardamos</h2>
     <ul>
-      <li>La dirección de la cuenta, los tokens cifrados y los datos extraídos de las facturas se guardan mientras la cuenta esté conectada. Al desconectarla se borran juntos.</li>
+      <li>La dirección de la cuenta, los tokens cifrados y los datos extraídos de las facturas se guardan mientras la cuenta esté conectada. Al desconectarla se borran juntos, las claves de API pierden el acceso a esa cuenta y se pide a Google que retire el permiso. Si Google no lo confirma, puedes quitarlo tú en <a href="https://myaccount.google.com/permissions">la página de permisos de tu cuenta</a>.</li>
       <li>Los registros de acceso se borran automáticamente a los 90 días.</li>
     </ul>
 

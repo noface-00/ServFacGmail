@@ -26,7 +26,7 @@ describe('crypto.util', () => {
   test('throws if the encrypted payload was tampered with', () => {
     const encrypted = encrypt('some-token');
     const [iv, authTag, data] = encrypted.split(':');
-    const tampered = `${iv}:${authTag}:${data.slice(0, -2)}ff`;
+    const tampered = `${iv}:${authTag}:${data.slice(0, -2)}${data.slice(-2) === 'ff' ? '00' : 'ff'}`;
     expect(() => decrypt(tampered)).toThrow();
   });
 
