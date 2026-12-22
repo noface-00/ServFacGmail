@@ -8,6 +8,8 @@ import {
   PdfNoTextError,
   PdfTooLargeError,
   PdfTimeoutError,
+  SRI_NOT_INVOICE,
+  UnsupportedDocumentError,
 } from './pdf-invoice.parser.js';
 import { GmailReauthRequiredError, isRetryableGmailError, mapWithConcurrency, positiveIntFromEnv, SCAN_CONCURRENCY, withRetry } from './gmail.util.js';
 
@@ -53,7 +55,7 @@ export interface ParsedInvoiceData {
   recipientEmail?: string;
   /** Where the data came from: the structured XML or the PDF's text (rule-based, less reliable). */
   origen?: 'xml' | 'pdf';
-  /** Only set from XML. A credit note's total is positive: subtract it, don't add it. */
+  /** Set from XML and from Ecuadorian PDFs with a valid clave de acceso. A credit note's total is positive: subtract it, don't add it. */
   tipoDocumento?: 'factura' | 'notaCredito';
   /** Set on PDF results when the total is missing or does not match subtotal + iva. */
   needsReview?: boolean;
@@ -66,6 +68,50 @@ export const PDF_MISSING_FIELDS_ERROR = 'PDF text is missing the total or the RU
 
 /** Reported in `fallidas` when a PDF is over `MAX_PDF_BYTES` or takes too long to read. */
 export const PDF_TOO_LARGE_ERROR = 'PDF is too large to read automatically, review this invoice manually';
+
+/** Reported in `fallidas`, followed by the type, for tax documents that are not invoices. */
+export const NOT_AN_INVOICE_ERROR = 'Document is not an invoice';
+
+const NOT_INVOICE_DTE = new Set(['50', '52', '56']); // guías de despacho, nota de débito
+const NOT_INVOICE_CFDI = new Set(['P', 'T', 'N']); // pago, traslado, nómina
+const NOT_INVOICE_ROOTS = new Set([
+  'comprobanteretencion', 'guiaremision', 'notadebito', // SRI
+  'debitnote', 'despatchadvice', 'receiptadvice', 'applicationresponse', // UBL
+  'retenciones', // CFDI de retenciones
+]);
+
+/** `/download-pdf` found no PDF, or several and cannot tell which one was asked for. */
+export class PdfNotFoundError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PdfNotFoundError';
+  }
+}
+
+const baseName = (name: string) => name.split('/').pop() || name;
+
+/** File name without folder, extension or the suffix SRI/e-invoicing systems add to signed XMLs. */
+const fileStem = (name: string) =>
+  baseName(name).toLowerCase().replace(/\.[^.]*$/, '').replace(/[-_ ]*(?:autorizado|firmado|signed)$/, '');
+
+/** The PDF that goes with the XML `name`: the one with the same name, or else the only PDF of the only XML. */
+function pdfFor<T>(pdfs: T[], nameOf: (pdf: T) => string, name: string, xmlCount: number): T | undefined {
+  const sameName = pdfs.filter((pdf) => fileStem(nameOf(pdf)) === fileStem(name));
+  if (sameName.length > 0) return sameName.length === 1 ? sameName[0] : undefined;
+  return pdfs.length === 1 && xmlCount <= 1 ? pdfs[0] : undefined;
+}
+
+/** Whether a PDF is the printed version of an invoice already read from the XML. */
+function isSameInvoice(pdf: ParsedInvoiceData, xml: ParsedInvoiceData, onlyCandidate: boolean): boolean {
+  if (pdf.claveAcceso && xml.claveAcceso) return pdf.claveAcceso === xml.claveAcceso;
+  const number = (inv: ParsedInvoiceData) => (inv.numeroFactura ?? '').replace(/[^a-z0-9]/gi, '').toUpperCase().replace(/^0+/, '');
+  const [a, b] = [number(pdf), number(xml)];
+  if (a && a === b) return true;
+  // The PDF may show the number without its series (000123), or be misread: with one PDF per XML an
+  // equal total is enough.
+  const compatible = onlyCandidate || a.endsWith(b) || b.endsWith(a);
+  return compatible && pdf.total === xml.total;
+}
 
 export interface FailedInvoice {
   messageId: string;
@@ -124,7 +170,7 @@ export interface InvoiceCache {
  * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
  * whenever a parser change should be re-applied to messages that were already scanned.
  */
-export const PARSER_VERSION = 3;
+export const PARSER_VERSION = 4;
 
 const MAX_MESSAGES_PER_SCAN = 500;
 
@@ -227,6 +273,7 @@ export const GMAIL_DOWNLOAD_ERROR = 'Gmail download failed';
 /** Groups failure messages into stable categories for the summary. */
 function failureType(error: string): string {
   if (error.startsWith(GMAIL_DOWNLOAD_ERROR)) return 'gmail';
+  if (error.startsWith(NOT_AN_INVOICE_ERROR)) return 'noEsFactura';
   if (error === PDF_NO_TEXT_ERROR) return 'pdfSinTexto';
   if (error === PDF_MISSING_FIELDS_ERROR) return 'pdfSinCampos';
   if (error.startsWith(PDF_TOO_LARGE_ERROR)) return 'pdfDemasiadoGrande';
@@ -295,6 +342,12 @@ export class ScannerService {
       if (Object.keys(val).length === 0) return '';
     }
     return '';
+  }
+
+  /** Parses an XML amount, keeping an explicit 0; `undefined` when it is missing or not a number. */
+  private amount(raw: string | undefined): number | undefined {
+    const value = parseFloat(raw ?? '');
+    return Number.isFinite(value) ? value : undefined;
   }
 
   /**
@@ -422,7 +475,7 @@ export class ScannerService {
       const comprobanteRaw = this.findDeepValue(result, 'comprobante');
       if (comprobanteRaw) {
         const comprobanteStr = this.getText(comprobanteRaw);
-        if (comprobanteStr && (comprobanteStr.includes('<factura') || comprobanteStr.includes('<notaCredito') || comprobanteStr.includes('<?xml'))) {
+        if (comprobanteStr.startsWith('<')) {
           try {
             const innerResult = await parser.parseStringPromise(comprobanteStr);
             if (innerResult) {
@@ -463,7 +516,7 @@ export class ScannerService {
 
       let ruc = '';
       let name = '';
-      let total = 0;
+      let total: number | undefined = undefined;
       let items: ParsedItem[] | undefined = [];
 
       let claveAcceso: string | undefined = undefined;
@@ -474,6 +527,8 @@ export class ScannerService {
       let moneda: string | undefined = undefined;
 
       const rootNode = result[rootKey] || result;
+      const unsupported = this.unsupportedDocumentType(result, rootNode, format);
+      if (unsupported) throw new UnsupportedDocumentError(unsupported);
 
       if (format === 'DTE') {
         const emisor = rootNode.Documento?.[0]?.Encabezado?.[0]?.Emisor?.[0] || this.findDeepValue(rootNode, 'emisor');
@@ -481,9 +536,9 @@ export class ScannerService {
         name = this.getText(this.findDeepValue(emisor, 'rznsoc') || this.findDeepValue(emisor, 'rznsocemisor'));
         
         const totales = rootNode.Documento?.[0]?.Encabezado?.[0]?.Totales?.[0] || this.findDeepValue(rootNode, 'totales');
-        total = parseFloat(this.getText(this.findDeepValue(totales, 'mnttotal')) || '0');
-        subtotal = parseFloat(this.getText(this.findDeepValue(totales, 'mntneto'))) || undefined;
-        iva = parseFloat(this.getText(this.findDeepValue(totales, 'iva'))) || undefined;
+        total = this.amount(this.getText(this.findDeepValue(totales, 'mnttotal')));
+        subtotal = this.amount(this.getText(this.findDeepValue(totales, 'mntneto')));
+        iva = this.amount(this.getText(this.findDeepValue(totales, 'iva')));
 
         const idDoc = rootNode.Documento?.[0]?.Encabezado?.[0]?.IdDoc?.[0] || this.findDeepValue(rootNode, 'iddoc');
         const folio = this.getText(this.findDeepValue(idDoc, 'folio'));
@@ -506,11 +561,11 @@ export class ScannerService {
         name = this.getText(this.findDeepValue(legalEntityNode, 'registrationname') || this.findDeepValue(supplierPartyNode, 'registrationname') || this.findDeepValue(supplierPartyNode, 'name'));
         
         const legalTotal = rootNode['cac:LegalMonetaryTotal']?.[0] || this.findDeepValue(rootNode, 'legalmonetarytotal');
-        total = parseFloat(this.getText(this.findDeepValue(legalTotal, 'payableamount')) || '0');
-        subtotal = parseFloat(this.getText(this.findDeepValue(legalTotal, 'taxexclusiveamount') || this.findDeepValue(legalTotal, 'lineextensionamount'))) || undefined;
+        total = this.amount(this.getText(this.findDeepValue(legalTotal, 'payableamount')));
+        subtotal = this.amount(this.getText(this.findDeepValue(legalTotal, 'taxexclusiveamount') || this.findDeepValue(legalTotal, 'lineextensionamount')));
 
         const taxTotalNode = rootNode['cac:TaxTotal']?.[0] || this.findDeepValue(rootNode, 'taxtotal');
-        iva = parseFloat(this.getText(this.findDeepValue(taxTotalNode, 'taxamount'))) || undefined;
+        iva = this.amount(this.getText(this.findDeepValue(taxTotalNode, 'taxamount')));
 
         claveAcceso = this.getText(rootNode['cbc:UUID']?.[0] || rootNode.UUID?.[0] || rootNode.uuid?.[0]) || undefined;
         numeroFactura = this.getText(rootNode['cbc:ID']?.[0] || rootNode.ID?.[0] || rootNode.id?.[0]) || undefined;
@@ -526,8 +581,8 @@ export class ScannerService {
         }
         
         if (rootNode.$) {
-          total = parseFloat(rootNode.$.Total || rootNode.$.total || '0');
-          subtotal = parseFloat(rootNode.$.SubTotal || rootNode.$.subtotal || '0') || undefined;
+          total = this.amount(rootNode.$.Total ?? rootNode.$.total);
+          subtotal = this.amount(rootNode.$.SubTotal ?? rootNode.$.subtotal);
           moneda = rootNode.$.Moneda || rootNode.$.moneda || undefined;
           // CFDI type E (Egreso) is Mexico's credit note.
           if ((rootNode.$.TipoDeComprobante || rootNode.$.tipoDeComprobante) === 'E') tipoDocumento = 'notaCredito';
@@ -544,15 +599,15 @@ export class ScannerService {
         const impuestos = rootNode['cfdi:Impuestos']?.[0] || this.findDeepValue(rootNode, 'impuestos');
         const traslados = impuestos?.['cfdi:Traslados']?.[0]?.['cfdi:Traslado'] || this.findDeepValue(impuestos, 'traslado') || [];
         const trasladosArr = Array.isArray(traslados) ? traslados : [traslados];
-        let computedIva = 0;
+        let computedIva: number | undefined;
         for (const tr of trasladosArr) {
           const trAttrs = tr.$ || {};
           const imp = trAttrs.Impuesto || trAttrs.impuesto || '';
           if (imp === '002' || imp.toLowerCase() === 'iva') {
-            computedIva += parseFloat(trAttrs.Importe || trAttrs.importe || '0');
+            computedIva = (computedIva ?? 0) + (this.amount(trAttrs.Importe ?? trAttrs.importe) ?? 0);
           }
         }
-        iva = computedIva > 0 ? computedIva : undefined;
+        iva = computedIva;
         
         items = this.extractItems(rootNode, 'CFDI');
       } else if (format === 'ECUADOR') {
@@ -568,8 +623,8 @@ export class ScannerService {
 
         const infoFactura = rootNode.infoFactura?.[0] || rootNode.infoNotaCredito?.[0]
           || this.findDeepValue(rootNode, 'infofactura') || this.findDeepValue(rootNode, 'infonotacredito');
-        total = parseFloat(this.getText(this.findDeepValue(infoFactura, 'importeTotal') || this.findDeepValue(infoFactura, 'valormodificacion')) || '0');
-        subtotal = parseFloat(this.getText(this.findDeepValue(infoFactura, 'totalsinimpuestos'))) || undefined;
+        total = this.amount(this.getText(this.findDeepValue(infoFactura, 'importeTotal') || this.findDeepValue(infoFactura, 'valormodificacion')));
+        subtotal = this.amount(this.getText(this.findDeepValue(infoFactura, 'totalsinimpuestos')));
         moneda = this.getText(this.findDeepValue(infoFactura, 'moneda')) || 'USD';
 
         const rawFecha = this.getText(this.findDeepValue(infoFactura, 'fechaemision'));
@@ -585,26 +640,26 @@ export class ScannerService {
         const totalConImpuestos = infoFactura?.totalConImpuestos?.[0] || this.findDeepValue(infoFactura, 'totalconimpuestos');
         const totalImpuesto = totalConImpuestos?.totalImpuesto || this.findDeepValue(totalConImpuestos, 'totalimpuesto') || [];
         const totalImpuestosArr = Array.isArray(totalImpuesto) ? totalImpuesto : [totalImpuesto];
-        let ecuIva = 0;
+        let ecuIva: number | undefined;
         for (const imp of totalImpuestosArr) {
           const cod = this.getText(this.findDeepValue(imp, 'codigo'));
           if (cod === '2') {
-            ecuIva += parseFloat(this.getText(this.findDeepValue(imp, 'valor')) || '0');
+            ecuIva = (ecuIva ?? 0) + (this.amount(this.getText(this.findDeepValue(imp, 'valor'))) ?? 0);
           }
         }
-        iva = ecuIva > 0 ? ecuIva : undefined;
+        iva = ecuIva;
 
         items = this.extractItems(rootNode, 'ECUADOR');
       } else {
         ruc = this.getText(this.findDeepValue(rootNode, 'rutemisor') || this.findDeepValue(rootNode, 'ruc') || this.findDeepValue(rootNode, 'rfc'));
         name = this.getText(this.findDeepValue(rootNode, 'rznsocemisor') || this.findDeepValue(rootNode, 'rznsoc') || this.findDeepValue(rootNode, 'razonsocial') || this.findDeepValue(rootNode, 'name'));
-        total = parseFloat(this.getText(this.findDeepValue(rootNode, 'mnttotal') || this.findDeepValue(rootNode, 'importetotal') || this.findDeepValue(rootNode, 'total')) || '0');
+        total = this.amount(this.getText(this.findDeepValue(rootNode, 'mnttotal') || this.findDeepValue(rootNode, 'importetotal') || this.findDeepValue(rootNode, 'total')));
         
         claveAcceso = this.getText(this.findDeepValue(rootNode, 'claveacceso') || this.findDeepValue(rootNode, 'uuid')) || undefined;
         numeroFactura = this.getText(rootNode.Folio || this.findDeepValue(rootNode, 'folio') || this.findDeepValue(rootNode, 'secuencial') || this.findDeepValue(rootNode, 'numerofactura') || this.findDeepValue(rootNode, 'id')) || undefined;
         fechaEmision = this.getText(rootNode.Fecha || this.findDeepValue(rootNode, 'fechaemision') || this.findDeepValue(rootNode, 'fecha') || this.findDeepValue(rootNode, 'issuedate')) || undefined;
-        subtotal = parseFloat(this.getText(this.findDeepValue(rootNode, 'subtotal') || this.findDeepValue(rootNode, 'totalsinimpuestos'))) || undefined;
-        iva = parseFloat(this.getText(this.findDeepValue(rootNode, 'iva') || this.findDeepValue(rootNode, 'impuesto') || this.findDeepValue(rootNode, 'taxamount'))) || undefined;
+        subtotal = this.amount(this.getText(this.findDeepValue(rootNode, 'subtotal') || this.findDeepValue(rootNode, 'totalsinimpuestos')));
+        iva = this.amount(this.getText(this.findDeepValue(rootNode, 'iva') || this.findDeepValue(rootNode, 'impuesto') || this.findDeepValue(rootNode, 'taxamount')));
         moneda = this.getText(this.findDeepValue(rootNode, 'moneda') || this.findDeepValue(rootNode, 'documentcurrencycode')) || undefined;
       }
 
@@ -616,18 +671,35 @@ export class ScannerService {
         supplierName: name || undefined,
         numeroFactura: numeroFactura || undefined,
         fechaEmision: fechaEmision || undefined,
-        subtotal: subtotal || undefined,
-        iva: iva || undefined,
-        total: total || undefined,
+        subtotal,
+        iva,
+        total,
         moneda: moneda || undefined,
         items: items || undefined,
       };
 
       return this.cleanParsedData(response);
     } catch (error) {
+      if (error instanceof UnsupportedDocumentError) throw error;
       console.error('Failed to parse XML invoice:', error);
       return undefined;
     }
+  }
+
+  /** The type of a known tax document that is not an invoice or credit note, or `undefined`. */
+  private unsupportedDocumentType(result: any, rootNode: any, format: string): string | undefined {
+    if (format === 'DTE') {
+      const tipo = this.getText(this.findDeepValue(rootNode, 'tipodte'));
+      return NOT_INVOICE_DTE.has(tipo) ? `DTE ${tipo}` : undefined;
+    }
+    if (format === 'CFDI') {
+      const tipo = rootNode.$?.TipoDeComprobante ?? rootNode.$?.tipoDeComprobante;
+      return NOT_INVOICE_CFDI.has(tipo) ? `CFDI ${tipo}` : undefined;
+    }
+    if (format !== 'GENERIC') return undefined;
+    const root = Object.keys(result ?? {})[0]?.split(':').pop() ?? '';
+    if (NOT_INVOICE_ROOTS.has(root.toLowerCase())) return root;
+    return SRI_NOT_INVOICE[this.getText(this.findDeepValue(this.findDeepValue(result, 'infotributaria'), 'coddoc'))];
   }
 
   /** Builds `after:YYYY/MM/DD` from `sinceDate`, defaulting to 30 days ago. */
@@ -881,7 +953,10 @@ export class ScannerService {
 
       if (attachments.length === 0) return { facturas: [], fallidas: [], addresses: counterparts, cacheable };
 
-      let hasSuccessfulXml = false;
+      // XMLs already identified (invoices or not): their PDFs add nothing.
+      const readXmlStems = new Set<string>();
+      const rejectedXmlStems: string[] = [];
+      const xmlInvoices: ParsedInvoiceData[] = [];
       const byExt = (ext: string) => attachments.filter((a) => a.filename.split('.').pop()?.toLowerCase() === ext);
 
       // 1. Direct XML files first
@@ -895,12 +970,19 @@ export class ScannerService {
           const parsedData = await this.parseXMLInvoice(buffer.toString('utf-8'));
           if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
             messageInvoices.push(tag(parsedData, att.attachmentId, att.filename));
-            hasSuccessfulXml = true;
+            xmlInvoices.push(parsedData);
+            readXmlStems.add(fileStem(att.filename));
           } else {
             fallidas.push({ messageId, filename: att.filename, error: 'XML data is missing RUC, name or total' });
           }
         } catch (err: any) {
           if (err instanceof GmailReauthRequiredError) throw err;
+          if (err instanceof UnsupportedDocumentError) {
+            readXmlStems.add(fileStem(att.filename));
+            rejectedXmlStems.push(fileStem(att.filename));
+            fallidas.push({ messageId, filename: att.filename, error: `${NOT_AN_INVOICE_ERROR}: ${err.documentType}` });
+            continue;
+          }
           console.error(`Failed to process direct XML attachment ${att.filename}:`, err);
           fallidas.push({ messageId, filename: att.filename, error: err.message || String(err) });
         }
@@ -926,8 +1008,9 @@ export class ScannerService {
             try {
               const parsedData = await this.parseXMLInvoice(xmlFile.buffer.toString('utf-8'));
               if (parsedData && (parsedData.supplierRuc || parsedData.supplierName || parsedData.total)) {
-                messageInvoices.push(tag(parsedData, att.attachmentId, xmlFile.entryName.split('/').pop() || xmlFile.entryName));
-                hasSuccessfulXml = true;
+                messageInvoices.push(tag(parsedData, att.attachmentId, baseName(xmlFile.entryName)));
+                xmlInvoices.push(parsedData);
+                readXmlStems.add(fileStem(xmlFile.entryName));
               } else {
                 fallidas.push({
                   messageId,
@@ -936,6 +1019,16 @@ export class ScannerService {
                 });
               }
             } catch (xmlErr: any) {
+              if (xmlErr instanceof UnsupportedDocumentError) {
+                readXmlStems.add(fileStem(xmlFile.entryName));
+                rejectedXmlStems.push(fileStem(xmlFile.entryName));
+                fallidas.push({
+                  messageId,
+                  filename: `${att.filename}/${xmlFile.entryName}`,
+                  error: `${NOT_AN_INVOICE_ERROR}: ${xmlErr.documentType}`,
+                });
+                continue;
+              }
               fallidas.push({
                 messageId,
                 filename: `${att.filename}/${xmlFile.entryName}`,
@@ -950,40 +1043,52 @@ export class ScannerService {
         }
       }
 
-      // 3. PDFs are only read when no XML parsed successfully for this message: the XML is exact,
-      //    while the PDF is read from its text with rules (see pdf-invoice.parser.ts).
-      if (!hasSuccessfulXml) {
-        for (const extZip of extractedZips) {
-          for (const pdfFile of extZip.pdfs) {
-            if (!(await this.readPdfInvoice(pdfFile.buffer, {
-              messageId,
-              attachmentId: extZip.attachmentId,
-              filename: pdfFile.entryName.split('/').pop() || pdfFile.entryName,
-              reportedFilename: `${extZip.zipFilename}/${pdfFile.entryName}`,
-              ...meta,
-            }, messageInvoices, fallidas))) cacheable = false;
-          }
-        }
+      // 3. PDFs: the XML is exact, so skip the PDF of every XML already read. The others may be other
+      //    invoices of the same message.
+      const pdfs = [
+        ...extractedZips.flatMap((zip) => zip.pdfs.map((file) => ({
+          attachmentId: zip.attachmentId,
+          filename: baseName(file.entryName),
+          reportedFilename: `${zip.zipFilename}/${file.entryName}`,
+          buffer: file.buffer as Buffer | undefined,
+        }))),
+        ...byExt('pdf').map((att) => ({
+          attachmentId: att.attachmentId,
+          filename: att.filename,
+          reportedFilename: att.filename,
+          buffer: undefined as Buffer | undefined,
+        })),
+      ];
+      const pdfStems = new Set(pdfs.map((file) => fileStem(file.filename)));
+      const pendingPdfs = pdfs.filter((file) => !readXmlStems.has(fileStem(file.filename)));
+      const xmlsWithoutPdf = xmlInvoices.filter((inv) => !pdfStems.has(fileStem(inv.filename!)));
+      // As many PDFs as XMLs without one: most likely the same invoices under another name.
+      const rejectedWithoutPdf = rejectedXmlStems.filter((stem) => !pdfStems.has(stem)).length;
+      const probablyCopies = pendingPdfs.length <= xmlsWithoutPdf.length + rejectedWithoutPdf;
+      const isCopy = (pdf: ParsedInvoiceData) =>
+        // Printed version of a payment, withholding…: only a clave de acceso proves it is an invoice.
+        (probablyCopies && rejectedWithoutPdf > 0 && !pdf.claveAcceso)
+        || xmlInvoices.some((xml) => isSameInvoice(pdf, xml, probablyCopies && xmlsWithoutPdf.includes(xml)));
 
-        for (const att of byExt('pdf')) {
-          try {
-            const buffer = await download(att.attachmentId);
-            if (!buffer) {
-              fallidas.push({ messageId, filename: att.filename, error: 'Attachment data is empty' });
-              continue;
-            }
-            if (!(await this.readPdfInvoice(buffer, {
-              messageId,
-              attachmentId: att.attachmentId,
-              filename: att.filename,
-              reportedFilename: att.filename,
-              ...meta,
-            }, messageInvoices, fallidas))) cacheable = false;
-          } catch (err: any) {
-            if (err instanceof GmailReauthRequiredError) throw err;
-            console.error(`Failed to download PDF attachment ${att.filename}:`, err);
-            fallidas.push({ messageId, filename: att.filename, error: err.message || String(err) });
+      for (const { buffer: zipped, ...file } of pendingPdfs) {
+        try {
+          const buffer = zipped ?? (await download(file.attachmentId));
+          if (!buffer) {
+            fallidas.push({ messageId, filename: file.reportedFilename, error: 'Attachment data is empty' });
+            continue;
           }
+          const found: ParsedInvoiceData[] = [];
+          const failed: FailedInvoice[] = [];
+          const complete = await this.readPdfInvoice(buffer, { messageId, ...file, ...meta }, found, failed);
+          if (probablyCopies && found.length === 0) continue;
+          if (!complete) cacheable = false;
+          messageInvoices.push(...found.filter((pdf) => !isCopy(pdf)));
+          // Next to an invoice, a PDF without invoice fields is just another document.
+          fallidas.push(...failed.filter((f) => xmlInvoices.length === 0 || f.error !== PDF_MISSING_FIELDS_ERROR));
+        } catch (err: any) {
+          if (err instanceof GmailReauthRequiredError) throw err;
+          console.error(`Failed to download PDF attachment ${file.reportedFilename}:`, err);
+          fallidas.push({ messageId, filename: file.reportedFilename, error: err.message || String(err) });
         }
       }
 
@@ -1039,6 +1144,12 @@ export class ScannerService {
         fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: PDF_NO_TEXT_ERROR });
       } else if (err instanceof PdfTooLargeError) {
         fallidas.push({ messageId: info.messageId, filename: info.reportedFilename, error: `${PDF_TOO_LARGE_ERROR} (${err.message})` });
+      } else if (err instanceof UnsupportedDocumentError) {
+        fallidas.push({
+          messageId: info.messageId,
+          filename: info.reportedFilename,
+          error: `${NOT_AN_INVOICE_ERROR}: ${err.documentType}`,
+        });
       } else {
         console.error(`Failed to read PDF ${info.reportedFilename}:`, err);
         fallidas.push({
@@ -1079,10 +1190,16 @@ export class ScannerService {
     if (payload) collectAttachmentParts(payload.parts ?? [payload]);
 
     const extOf = (name?: string) => name?.split('.').pop()?.toLowerCase();
-    const firstWithExt = (ext: string) => allAttachmentParts.find((p) => extOf(p.filename) === ext);
-    /** The part to serve instead of a non-PDF one: the message's PDF, or the ZIP for an XML. */
-    const swapFor = (ext?: string) =>
-      ext === 'pdf' ? undefined : (firstWithExt('pdf') ?? (ext === 'xml' ? firstWithExt('zip') : undefined));
+    const withExtension = (ext: string) => allAttachmentParts.filter((p) => extOf(p.filename) === ext);
+    /** The part to serve instead of an XML: its PDF, or the ZIP when no PDF is attached. */
+    const swapFor = (xmlName?: string) => {
+      const pdfs = withExtension('pdf');
+      if (pdfs.length === 0) return withExtension('zip')[0];
+      if (!xmlName) return pdfs[0]; // documented default when the caller gives no filename
+      const swap = pdfFor(pdfs, (p) => p.filename, xmlName, withExtension('xml').length);
+      if (!swap) throw new PdfNotFoundError(`Cannot tell which PDF of message ${messageId} belongs to ${xmlName}`);
+      return swap;
+    };
     const fetchAttachment = async (id: string): Promise<Buffer | undefined> => {
       const attachment = await withRetry(() => gmail.users.messages.attachments.get({ userId: 'me', messageId, id }));
       const data = attachment?.data?.data;
@@ -1090,7 +1207,7 @@ export class ScannerService {
     };
 
     // Gmail attachment ids change between fetches and callers may store them truncated, so a long
-    // id also matches by prefix and enables the swaps and fallbacks below.
+    // id also matches by prefix and enables the fallbacks below.
     const cleanTargetId = decodeURIComponent(params.gmailAttachmentId).trim();
     const lenient = cleanTargetId.length >= 50;
     let targetPart: any = allAttachmentParts.find((p) => {
@@ -1098,22 +1215,21 @@ export class ScannerService {
       return id === cleanTargetId || (lenient && id.startsWith(cleanTargetId));
     });
 
-    if (targetPart && lenient) {
-      const swap = swapFor(extOf(targetPart.filename));
-      if (swap) {
-        console.log(`Matched part ${targetPart.filename} is not a PDF, serving ${swap.filename} instead.`);
-        targetPart = swap;
-      }
-    }
-
     if (!targetPart && lenient) {
-      // Fallback: the only attachment, else the only PDF/ZIP, else the one with the requested name.
+      // Fallback: the one with the requested name, else the only attachment, else the only PDF/ZIP.
       const pdfOrZip = allAttachmentParts.filter((p) => ['pdf', 'zip'].includes(extOf(p.filename) ?? ''));
       targetPart =
-        allAttachmentParts.length === 1 ? allAttachmentParts[0]
-        : pdfOrZip.length === 1 ? pdfOrZip[0]
-        : allAttachmentParts.find((p) => params.targetPdfFilename && p.filename === params.targetPdfFilename);
+        allAttachmentParts.find((p) => params.targetPdfFilename && p.filename === params.targetPdfFilename)
+        ?? (allAttachmentParts.length === 1 ? allAttachmentParts[0] : pdfOrZip.length === 1 ? pdfOrZip[0] : undefined);
       if (targetPart) console.log(`Fallback: exact match not found for attachmentId. Using: ${targetPart.filename}`);
+    }
+
+    if (targetPart && extOf(targetPart.filename) === 'xml') {
+      const swap = swapFor(targetPart.filename);
+      if (swap) {
+        console.log(`Attachment ${targetPart.filename} is an XML, serving ${swap.filename} instead.`);
+        targetPart = swap;
+      }
     }
 
     let attachmentBuffer: Buffer | undefined;
@@ -1139,7 +1255,7 @@ export class ScannerService {
       if (!attachmentBuffer) {
         const availableIds = allAttachmentParts.map((p) => p.body?.attachmentId).filter(Boolean);
         console.error(`Attachment matching "${params.gmailAttachmentId}" not found. Available IDs:`, availableIds);
-        throw new Error(`Attachment with ID ${params.gmailAttachmentId} not found in message ${messageId}`);
+        throw new PdfNotFoundError(`Attachment with ID ${params.gmailAttachmentId} not found in message ${messageId}`);
       }
 
       // Detect the type from the content signature.
@@ -1155,7 +1271,7 @@ export class ScannerService {
         filename = withExt('xml');
       }
 
-      const swap = swapFor(mimeType.split('/')[1]);
+      const swap = mimeType === 'application/xml' ? swapFor(params.targetPdfFilename) : undefined;
       if (swap) {
         console.log(`Direct fetch returned ${mimeType}, serving ${swap.filename} from the message instead.`);
         const swapped = await fetchAttachment(swap.body.attachmentId);
@@ -1170,23 +1286,27 @@ export class ScannerService {
     const ext = filename.split('.').pop()?.toLowerCase();
 
     if (ext !== 'pdf' && ext !== 'zip') {
-      throw new Error(`No PDF or ZIP attachment found in message ${messageId}`);
+      throw new PdfNotFoundError(`No PDF or ZIP attachment found in message ${messageId}`);
     }
 
     // 3. Handle ZIP files (same size limits as the scan)
     if (ext === 'zip') {
-      const { pdfs } = readZipInvoiceFiles(attachmentBuffer);
+      const { xmls, pdfs } = readZipInvoiceFiles(attachmentBuffer);
 
       let pdfEntry: ZipFile | undefined;
       if (params.targetPdfFilename) {
         pdfEntry = pdfs.find(entry => entry.entryName === params.targetPdfFilename || entry.entryName.endsWith('/' + params.targetPdfFilename));
+        // The scan returns the XML's name: serve the PDF that goes with it.
+        if (!pdfEntry && extOf(params.targetPdfFilename) !== 'pdf') {
+          pdfEntry = pdfFor(pdfs, (entry) => entry.entryName, params.targetPdfFilename, xmls.length);
+        }
       } else {
         // First PDF
         pdfEntry = pdfs[0];
       }
 
       if (!pdfEntry) {
-        throw new Error(`No PDF file found inside the ZIP attachment`);
+        throw new PdfNotFoundError(`No PDF file found inside the ZIP attachment`);
       }
 
       return {

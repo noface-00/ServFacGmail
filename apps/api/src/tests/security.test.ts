@@ -13,6 +13,7 @@ const mockRevokeKey = jest.fn();
 const mockAuditCreate = jest.fn();
 
 jest.mock('../scanner.service.js', () => ({
+  ...jest.requireActual('../scanner.service.js'),
   ScannerService: jest.fn().mockImplementation(() => ({
     scan: (...args: any[]) => mockScan(...args),
     scanSent: jest.fn(),

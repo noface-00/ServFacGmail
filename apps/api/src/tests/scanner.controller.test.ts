@@ -2,6 +2,7 @@ import request from 'supertest';
 import app from '../index.js';
 import { AccountNotFoundError } from '../accounts.service.js';
 import { GmailReauthRequiredError } from '../gmail.util.js';
+import { PdfNotFoundError } from '../scanner.service.js';
 
 const mockScan = jest.fn();
 const mockScanSent = jest.fn();
@@ -10,6 +11,7 @@ const mockGetAuthorizedClient = jest.fn();
 
 jest.mock('../scanner.service.js', () => {
   return {
+    ...jest.requireActual('../scanner.service.js'),
     ScannerService: jest.fn().mockImplementation(() => {
       return {
         scan: (...args: any[]) => mockScan(...args),
@@ -504,6 +506,16 @@ describe('ScannerController Integration Tests', () => {
         authClient: fakeAuthClient,
         targetPdfFilename: undefined,
       });
+    });
+
+    test('returns 404, not 500, when there is no PDF to serve', async () => {
+      mockDownloadInvoicePDF.mockRejectedValue(new PdfNotFoundError('several PDFs'));
+      const response = await request(app)
+        .get('/download-pdf')
+        .set('x-api-key', 'test-api-key')
+        .query({ messageId: 'msg-123', attachmentId: 'att-555', accountEmail: 'compras@empresa.com' });
+      expect(response.status).toBe(404);
+      expect(response.body.technicalError).toBe('several PDFs');
     });
 
     test('encodes non-Latin-1 filenames and quotes in Content-Disposition', async () => {
