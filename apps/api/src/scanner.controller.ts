@@ -3,6 +3,7 @@ import { ScannerService, PdfNotFoundError, ScanRequest, ScanSentRequest, ScanRes
 import { AccountsService, AccountNotFoundError } from './accounts.service.js';
 import { InvoiceCacheService } from './invoice-cache.service.js';
 import { GmailReauthRequiredError } from './gmail.util.js';
+import { TooManyScansError, withScanSlot } from './scan-slots.js';
 
 /** Maps the account/auth errors every handler shares to 404/409, anything else to 500. */
 function sendError(res: Response, error: any, userMessage: string, logLabel: string): void {
@@ -17,6 +18,14 @@ function sendError(res: Response, error: any, userMessage: string, logLabel: str
     // Google revoked or expired the refresh token: the account must be connected again.
     res.status(409).json({
       userMessage: 'La autorización de Gmail expiró o fue revocada. Vuelva a conectar la cuenta mediante /auth/google/login.',
+      technicalError: error.message,
+    });
+    return;
+  }
+  if (error instanceof TooManyScansError) {
+    res.setHeader('Retry-After', '15');
+    res.status(429).json({
+      userMessage: 'Hay demasiados escaneos en curso. Intente de nuevo en unos segundos.',
       technicalError: error.message,
     });
     return;
@@ -55,6 +64,11 @@ export class ScannerController {
   private makeScanHandler(config: ScanHandlerConfig) {
     const { field, who, label } = config;
     return async (req: Request, res: Response): Promise<void> => {
+      const disconnected = new AbortController();
+      if (res.destroyed) disconnected.abort(); // it left while the key was being checked
+      res.on('close', () => {
+        if (!res.writableFinished) disconnected.abort();
+      });
       try {
         const { sinceDate } = req.body;
         // Lowercase once: the cache rows reference GmailAccount.email, which is stored lowercase.
@@ -95,16 +109,21 @@ export class ScannerController {
         const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
 
         console.log(`Starting ${label.toLowerCase()} for ${emails.length} ${who}...`);
-        const { facturas, fallidas, truncated, cached, resumen } = await config.run({
+        const { facturas, fallidas, truncated, cached, resumen } = await withScanSlot(accountEmail, () => config.run({
           authClient,
           [field]: emails,
           sinceDate,
           accountEmail,
-        } as ScanRequest & ScanSentRequest);
+          signal: disconnected.signal,
+        } as ScanRequest & ScanSentRequest));
         console.log(`${label} completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
 
         res.status(200).json({ facturas, count: facturas.length, fallidas, truncated, cached, resumen });
       } catch (error: any) {
+        if (disconnected.signal.aborted) {
+          console.log(`${label} cancelled: the client disconnected`);
+          return;
+        }
         sendError(res, error, config.errorMessage, `${label} execution error`);
       }
     };

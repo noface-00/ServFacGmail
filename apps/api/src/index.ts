@@ -12,6 +12,7 @@ import { auditAccess } from './audit.middleware.js';
 import { globalLimiter, scanLimiter } from './rate-limit.js';
 import { correlationId, prefixConsoleWithCorrelationId } from './correlation.js';
 import { scheduleAuditRetention } from './audit-retention.js';
+import { handleShutdownSignals, ready } from './lifecycle.js';
 import {
   validate,
   validateDownloadPdf,
@@ -60,26 +61,30 @@ const accountsController = new AccountsController();
 const apiKeysController = new ApiKeysController();
 
 // Routes
-app.post('/scan', requireApiKey, scanLimiter, enforceAccountScope, auditAccess, validate(scanSchema), scannerController.scan);
-app.post('/scan-sent', requireApiKey, scanLimiter, enforceAccountScope, auditAccess, validate(scanSentSchema), scannerController.scanSent);
-app.get('/download-pdf', requireApiKey, scanLimiter, enforceAccountScope, auditAccess, validateDownloadPdf, scannerController.downloadPDF);
-app.post('/download-pdf', requireApiKey, scanLimiter, enforceAccountScope, auditAccess, validateDownloadPdf, scannerController.downloadPDF);
+app.post('/scan', requireApiKey, scanLimiter, auditAccess, enforceAccountScope, validate(scanSchema), scannerController.scan);
+app.post('/scan-sent', requireApiKey, scanLimiter, auditAccess, enforceAccountScope, validate(scanSentSchema), scannerController.scanSent);
+app.get('/download-pdf', requireApiKey, scanLimiter, auditAccess, enforceAccountScope, validateDownloadPdf, scannerController.downloadPDF);
+app.post('/download-pdf', requireApiKey, scanLimiter, auditAccess, enforceAccountScope, validateDownloadPdf, scannerController.downloadPDF);
 
 // Google OAuth account connection routes.
 // /auth/google/callback has no x-api-key: it's hit by the end user's browser after
 // Google's redirect, so it's protected by the signed `state` param instead (see oauth-state.ts).
 // Connecting/disconnecting Gmail accounts is privileged, so those routes require the master key.
-app.get('/auth/google/login', requireApiKey, requireAdmin, auditAccess, accountsController.login);
+app.get('/auth/google/login', requireApiKey, auditAccess, requireAdmin, accountsController.login);
 app.get('/auth/google/callback', accountsController.callback);
 app.get('/accounts', requireApiKey, auditAccess, accountsController.list);
-app.delete('/accounts/:email', requireApiKey, requireAdmin, auditAccess, validate(emailParamSchema, 'params'), accountsController.remove);
+app.delete('/accounts/:email', requireApiKey, auditAccess, requireAdmin, validate(emailParamSchema, 'params'), accountsController.remove);
 
 // API key management (master key only)
-app.post('/admin/api-keys', requireApiKey, requireAdmin, auditAccess, validate(createApiKeySchema), apiKeysController.create);
-app.get('/admin/api-keys', requireApiKey, requireAdmin, auditAccess, apiKeysController.list);
-app.delete('/admin/api-keys/:id', requireApiKey, requireAdmin, auditAccess, apiKeysController.revoke);
+app.post('/admin/api-keys', requireApiKey, auditAccess, requireAdmin, validate(createApiKeySchema), apiKeysController.create);
+app.get('/admin/api-keys', requireApiKey, auditAccess, requireAdmin, apiKeysController.list);
+app.delete('/admin/api-keys/:id', requireApiKey, auditAccess, requireAdmin, apiKeysController.revoke);
 
-// Health check endpoint
+// Readiness: configuration and database. For monitoring; the proxy uses /health, so that a database
+// outage does not take down the public pages.
+app.get('/ready', ready);
+
+// Health check endpoint: the process is alive
 app.get('/health', (req, res) => {
   res.status(200).json({ status: 'ok', service: 'gmail-scanner-service' });
 });
@@ -99,12 +104,13 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 // Start server
 if (process.env.NODE_ENV !== 'test') {
   scheduleAuditRetention();
-  app.listen(port, () => {
+  const server = app.listen(port, () => {
     console.log(`===============================================`);
     console.log(`  Gmail Invoice Scanner Service running on port ${port}`);
     console.log(`  POST /scan is active and ready`);
     console.log(`===============================================`);
   });
+  handleShutdownSignals(server);
 }
 
 export default app;

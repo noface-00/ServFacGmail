@@ -17,6 +17,7 @@ jest.mock('../prisma.js', () => ({
       findMany: jest.fn(),
       upsert: jest.fn(),
       update: jest.fn(),
+      updateMany: jest.fn(),
       delete: jest.fn(),
     },
     $executeRaw: jest.fn(),
@@ -30,6 +31,7 @@ const mockedPrisma = prisma as unknown as {
     findMany: jest.Mock;
     upsert: jest.Mock;
     update: jest.Mock;
+    updateMany: jest.Mock;
     delete: jest.Mock;
   };
   $executeRaw: jest.Mock;
@@ -142,13 +144,15 @@ describe('AccountsService', () => {
       });
       mockGetProfile.mockResolvedValue({ data: { emailAddress: 'compras@empresa.com' } });
       mockedPrisma.gmailAccount.findUnique.mockResolvedValue({ email: 'compras@empresa.com' });
-      mockedPrisma.gmailAccount.upsert.mockResolvedValue({});
+      mockedPrisma.gmailAccount.update.mockResolvedValue({});
 
       const email = await accountsService.handleCallback('auth-code', state);
 
       expect(email).toBe('compras@empresa.com');
-      const call = mockedPrisma.gmailAccount.upsert.mock.calls[0][0];
-      expect(call.update.refreshTokenEnc).toBeUndefined();
+      expect(mockedPrisma.gmailAccount.upsert).not.toHaveBeenCalled();
+      const call = mockedPrisma.gmailAccount.update.mock.calls[0][0];
+      expect(decrypt(call.data.accessTokenEnc)).toBe('new-access-token');
+      expect(call.data).not.toHaveProperty('refreshTokenEnc');
     });
   });
 
@@ -268,19 +272,21 @@ describe('AccountsService', () => {
         refreshTokenEnc: encrypt('stored-refresh-token'),
         accessTokenExpiresAt: new Date(),
       });
-      mockedPrisma.gmailAccount.update.mockResolvedValue({});
+      mockedPrisma.gmailAccount.updateMany.mockResolvedValue({ count: 1 });
 
       await accountsService.getAuthorizedClient('a@empresa.com');
       const tokensListener = mockOn.mock.calls.find((call) => call[0] === 'tokens')![1];
 
       const newExpiry = Date.now() + 3600_000;
-      await tokensListener({ access_token: 'refreshed-access-token', expiry_date: newExpiry });
+      tokensListener({ access_token: 'refreshed-access-token', expiry_date: newExpiry });
+      await new Promise((resolve) => setImmediate(resolve));
 
-      expect(mockedPrisma.gmailAccount.update).toHaveBeenCalledTimes(1);
-      const updateCall = mockedPrisma.gmailAccount.update.mock.calls[0][0];
-      expect(updateCall.where).toEqual({ email: 'a@empresa.com' });
+      expect(mockedPrisma.gmailAccount.updateMany).toHaveBeenCalledTimes(1);
+      const updateCall = mockedPrisma.gmailAccount.updateMany.mock.calls[0][0];
+      const { refreshTokenEnc } = await mockedPrisma.gmailAccount.findUnique.mock.results[0].value;
+      expect(updateCall.where).toEqual({ email: 'a@empresa.com', refreshTokenEnc });
       expect(decrypt(updateCall.data.accessTokenEnc)).toBe('refreshed-access-token');
-      expect(updateCall.data.refreshTokenEnc).toBeUndefined();
+      expect(updateCall.data.refreshTokenEnc).toBe(refreshTokenEnc);
     });
   });
 });

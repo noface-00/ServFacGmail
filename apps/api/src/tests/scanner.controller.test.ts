@@ -243,6 +243,7 @@ describe('ScannerController Integration Tests', () => {
         supplierEmails: ['supplier@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
         accountEmail: 'compras@empresa.com',
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -395,6 +396,7 @@ describe('ScannerController Integration Tests', () => {
         clientEmails: ['cliente@test.com'],
         sinceDate: '2026-06-01T00:00:00.000Z',
         accountEmail: 'ventas@empresa.com',
+        signal: expect.any(AbortSignal),
       });
     });
 

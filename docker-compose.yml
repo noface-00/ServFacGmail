@@ -6,6 +6,8 @@ services:
       context: .
       dockerfile: apps/api/Dockerfile
     restart: unless-stopped
+    # Mayor que SHUTDOWN_TIMEOUT_MS (25 s): deja terminar los escaneos en curso al desplegar.
+    stop_grace_period: 30s
     env_file: apps/api/.env
     environment:
       PORT: "3005"

@@ -48,6 +48,8 @@ export interface RetryOptions {
   attempts?: number;
   baseDelayMs?: number;
   maxDelayMs?: number;
+  /** Stops retrying (and starting) once aborted, e.g. when the client disconnected. */
+  signal?: AbortSignal;
   /** Injectable for tests. */
   sleep?: (ms: number) => Promise<void>;
 }
@@ -66,6 +68,7 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
   const sleep = opts.sleep ?? defaultSleep;
 
   for (let attempt = 1; ; attempt++) {
+    opts.signal?.throwIfAborted();
     try {
       return await fn();
     } catch (err) {
@@ -78,7 +81,10 @@ export async function withRetry<T>(fn: () => Promise<T>, opts: RetryOptions = {}
   }
 }
 
-/** Maps `items` through `fn` with at most `limit` calls in flight, keeping the input order. */
+/**
+ * Maps `items` through `fn` with at most `limit` calls in flight, keeping the input order. After a
+ * failure it starts no more calls, and rejects once the ones in flight have finished.
+ */
 export async function mapWithConcurrency<T, R>(
   items: readonly T[],
   limit: number,
@@ -86,14 +92,21 @@ export async function mapWithConcurrency<T, R>(
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
+  let failed = false;
   const worker = async () => {
-    while (next < items.length) {
+    while (next < items.length && !failed) {
       const index = next++;
-      results[index] = await fn(items[index], index);
+      try {
+        results[index] = await fn(items[index], index);
+      } catch (err) {
+        failed = true;
+        throw err;
+      }
     }
   };
   const workers = Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker);
-  await Promise.all(workers);
+  await Promise.allSettled(workers);
+  await Promise.all(workers); // rethrows the first failure
   return results;
 }
 
