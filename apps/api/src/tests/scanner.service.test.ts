@@ -164,6 +164,41 @@ describe('ScannerService', () => {
       });
     });
 
+    describe('item code', () => {
+      const sri = (codes: string) => `<factura><infoTributaria><ruc>1791234567001</ruc><razonSocial>P</razonSocial></infoTributaria>
+        <infoFactura><importeTotal>10.00</importeTotal></infoFactura><detalles><detalle>${codes}<descripcion>Sello</descripcion>
+        <cantidad>1</cantidad><precioUnitario>10.00</precioUnitario>
+        <impuestos><impuesto><codigo>2</codigo><codigoPorcentaje>4</codigoPorcentaje></impuesto></impuestos></detalle></detalles></factura>`;
+      const ubl = (id: string) => `<Invoice xmlns:cac="a" xmlns:cbc="b"><cac:AccountingSupplierParty><cac:Party><cac:PartyIdentification>
+        <cbc:ID>20123456789</cbc:ID></cac:PartyIdentification></cac:Party></cac:AccountingSupplierParty><cac:LegalMonetaryTotal>
+        <cbc:PayableAmount>10</cbc:PayableAmount></cac:LegalMonetaryTotal><cac:InvoiceLine><cbc:ID>1</cbc:ID><cac:Item>
+        <cbc:Description>Sello</cbc:Description>${id}</cac:Item><cac:Price><cbc:PriceAmount>10</cbc:PriceAmount></cac:Price></cac:InvoiceLine></Invoice>`;
+      const dte = (code: string) => `<DTE><Documento><Encabezado><Emisor><RUTEmisor>76123456-7</RUTEmisor></Emisor><Totales><MntTotal>10</MntTotal>
+        </Totales></Encabezado><Detalle>${code}<NmbItem>Sello</NmbItem><QtyItem>1</QtyItem><PrcItem>10</PrcItem></Detalle></Documento></DTE>`;
+      const cfdi = (attr: string) => `<cfdi:Comprobante Total="10" xmlns:cfdi="c"><cfdi:Emisor Rfc="ABC123456T1" Nombre="P"/><cfdi:Conceptos>
+        <cfdi:Concepto ${attr} ClaveProdServ="999" Descripcion="Sello" Cantidad="1" ValorUnitario="10"/></cfdi:Conceptos></cfdi:Comprobante>`;
+
+      test.each([
+        ['SRI', sri('<codigoPrincipal> A-1 </codigoPrincipal><codigoAuxiliar>X</codigoAuxiliar>'), 'A-1'],
+        ['SRI with only the auxiliary code', sri('<codigoAuxiliar>X-9</codigoAuxiliar>'), 'X-9'],
+        ['SRI credit note', sri('<codigoInterno>N-1</codigoInterno>').replace(/factura>/g, 'notaCredito>').replace(/infoFactura>/g, 'infoNotaCredito>').replace(/importeTotal>/g, 'valorModificacion>'), 'N-1'],
+        ['SRI without code', sri(''), undefined],
+        ['UBL seller code', ubl('<cac:SellersItemIdentification><cbc:ID>U-1</cbc:ID></cac:SellersItemIdentification>'), 'U-1'],
+        ['UBL standard code', ubl('<cac:StandardItemIdentification><cbc:ID>779</cbc:ID></cac:StandardItemIdentification>'), '779'],
+        ['UBL without code', ubl(''), undefined],
+        ['DTE', dte('<CdgItem><TpoCodigo>INT1</TpoCodigo><VlrCodigo>D-1</VlrCodigo></CdgItem>'), 'D-1'],
+        ['DTE without code', dte(''), undefined],
+        ['CFDI', cfdi('NoIdentificacion="C-1"'), 'C-1'],
+        ['CFDI without code', cfdi(''), undefined],
+      ])('%s', async (_name, xml, codigo) => {
+        setupGmailAttachmentMock('f.xml', 'text/xml', Buffer.from(xml));
+        const { facturas } = await scannerService.scan(defaultScanRequest);
+        expect(facturas[0].items).toHaveLength(1);
+        expect(facturas[0].items![0].codigo).toBe(codigo);
+        expect('codigo' in facturas[0].items![0]).toBe(codigo !== undefined);
+      });
+    });
+
     test('should parse Chile (DTE) XML structure correctly', async () => {
       const xmlChile = `
         <DTE>

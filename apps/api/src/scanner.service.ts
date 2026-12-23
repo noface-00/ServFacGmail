@@ -34,6 +34,8 @@ export interface ScanSentRequest {
 }
 
 export interface ParsedItem {
+  /** The seller's own product code. Only set from XML, when the document has one. */
+  codigo?: string;
   nombre: string;
   cantidad: number;
   precioUnitario: number;
@@ -173,7 +175,7 @@ export interface InvoiceCache {
  * Version of the XML/PDF readers. Cached results from another version are ignored, so bump it
  * whenever a parser change should be re-applied to messages that were already scanned.
  */
-export const PARSER_VERSION = 5;
+export const PARSER_VERSION = 6;
 
 const MAX_MESSAGES_PER_SCAN = 500;
 
@@ -408,7 +410,9 @@ export class ScannerService {
    */
   private extractItems(obj: any, format: string): ParsedItem[] | undefined {
     const items: ParsedItem[] = [];
-    
+    const withCode = (codigo: string | undefined, item: ParsedItem): ParsedItem => (codigo?.trim() ? { codigo: codigo.trim(), ...item } : item);
+    const firstText = (node: any, ...keys: string[]) => keys.map((key) => this.getText(this.findDeepValue(node, key))).find(Boolean);
+
     if (format === 'CFDI') {
       const conceptosParent = this.findDeepValue(obj, 'conceptos');
       if (conceptosParent) {
@@ -420,7 +424,7 @@ export class ScannerService {
           const precioUnitario = parseFloat(attrs.ValorUnitario || attrs.valorunitario || '0');
           const total = parseFloat(attrs.Importe || attrs.importe || String(cantidad * precioUnitario));
           if (nombre) {
-            items.push({ nombre, cantidad, precioUnitario, total });
+            items.push(withCode(attrs.NoIdentificacion || attrs.noIdentificacion, { nombre, cantidad, precioUnitario, total }));
           }
         }
       }
@@ -434,7 +438,7 @@ export class ScannerService {
         const precioUnitario = parseFloat(this.getText(this.findDeepValue(det, 'prcitem')) || '0');
         const total = parseFloat(this.getText(this.findDeepValue(det, 'montoitem')) || String(cantidad * precioUnitario));
         if (nombre) {
-          items.push({ nombre, cantidad, precioUnitario, total });
+          items.push(withCode(firstText(det, 'vlrcodigo'), { nombre, cantidad, precioUnitario, total }));
         }
       }
     } else if (format === 'UBL') {
@@ -450,7 +454,7 @@ export class ScannerService {
         const total = parseFloat(this.getText(this.findDeepValue(line, 'lineextensionamount')) || String(cantidad * precioUnitario));
         
         if (nombre) {
-          items.push({ nombre, cantidad, precioUnitario, total });
+          items.push(withCode(['sellersitemidentification', 'standarditemidentification'].map((key) => firstText(this.findDeepValue(itemNode, key), 'id')).find(Boolean), { nombre, cantidad, precioUnitario, total }));
         }
       }
     } else if (format === 'ECUADOR') {
@@ -463,7 +467,7 @@ export class ScannerService {
         const precioUnitario = parseFloat(this.getText(this.findDeepValue(det, 'preciounitario')) || '0');
         const total = parseFloat(this.getText(this.findDeepValue(det, 'preciototalsinimpuesto')) || String(cantidad * precioUnitario));
         if (nombre) {
-          items.push({ nombre, cantidad, precioUnitario, total });
+          items.push(withCode(firstText(det, 'codigoprincipal', 'codigointerno', 'codigoauxiliar', 'codigoadicional'), { nombre, cantidad, precioUnitario, total }));
         }
       }
     }

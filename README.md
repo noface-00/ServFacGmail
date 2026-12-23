@@ -213,6 +213,7 @@ Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `su
         "moneda": "USD",
         "items": [
           {
+            "codigo": "FA-1020", // código del producto según el proveedor; solo desde XML y si el documento lo trae
             "nombre": "Filtro de Aceite Heavy Duty",
             "cantidad": 5,
             "precioUnitario": 20000,
