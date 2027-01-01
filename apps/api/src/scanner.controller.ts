@@ -109,7 +109,7 @@ export class ScannerController {
         const authClient = await this.accountsService.getAuthorizedClient(accountEmail);
 
         console.log(`Starting ${label.toLowerCase()} for ${emails.length} ${who}...`);
-        const { facturas, fallidas, truncated, cached, resumen } = await withScanSlot(accountEmail, () => config.run({
+        const { facturas, fallidas, truncated, cached, resumen, omitidos } = await withScanSlot(accountEmail, () => config.run({
           authClient,
           [field]: emails,
           sinceDate,
@@ -118,7 +118,7 @@ export class ScannerController {
         } as ScanRequest & ScanSentRequest));
         console.log(`${label} completed. Found ${facturas.length} valid invoice attachments, ${fallidas.length} failures.`, resumen ?? '');
 
-        res.status(200).json({ facturas, count: facturas.length, fallidas, truncated, cached, resumen });
+        res.status(200).json({ facturas, count: facturas.length, fallidas, truncated, cached, resumen, omitidos });
       } catch (error: any) {
         if (disconnected.signal.aborted) {
           console.log(`${label} cancelled: the client disconnected`);

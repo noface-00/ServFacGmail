@@ -836,9 +836,10 @@ describe('ScannerService', () => {
 
       const { facturas, fallidas, truncated } = await scannerService.scan(defaultScanRequest);
 
-      expect(mockList).toHaveBeenCalledTimes(2);
+      expect(mockList).toHaveBeenCalledTimes(3); // 2 pages + the skipped-mail search
       expect(mockList).toHaveBeenNthCalledWith(1, expect.objectContaining({ pageToken: undefined }));
       expect(mockList).toHaveBeenNthCalledWith(2, expect.objectContaining({ pageToken: 'token-page-2' }));
+      expect(mockList).toHaveBeenNthCalledWith(3, expect.objectContaining({ q: expect.stringContaining('-filename:pdf') }));
 
       expect(facturas).toHaveLength(2);
       expect(facturas[0].messageId).toBe('msg-page1');
@@ -865,7 +866,8 @@ describe('ScannerService', () => {
 
       const { facturas, fallidas, truncated } = await scannerService.scan(defaultScanRequest);
 
-      expect(mockList).toHaveBeenCalledTimes(1);
+      expect(mockList).toHaveBeenCalledTimes(2); // the capped search + the skipped-mail one
+      expect(mockList).toHaveBeenNthCalledWith(2, expect.objectContaining({ q: expect.stringContaining('-filename:pdf') }));
       expect(truncated).toBe(true);
     });
 
@@ -1615,7 +1617,7 @@ describe('ScannerService', () => {
       const cachedInvoice = { messageId: 'msg-123', origen: 'xml', supplierRuc: '1790012345001', total: 10 };
       const cache = makeCache({ 'msg-123': { facturas: [cachedInvoice], fallidas: [], addresses: ['supplier@example.com'] } });
       const service = new ScannerService(cache);
-      mockList.mockResolvedValue({ data: { messages: [{ id: 'msg-123' }] } });
+      mockList.mockResolvedValueOnce({ data: { messages: [{ id: 'msg-123' }] } }).mockResolvedValue({ data: {} }); // nothing skipped
 
       const result = await service.scan({ ...defaultScanRequest, accountEmail: 'compras@empresa.com' });
 
@@ -1817,6 +1819,133 @@ describe('ScannerService', () => {
 
       expect(xmls.map((f) => f.entryName)).toEqual(['a/factura.xml']);
       expect(pdfs.map((f) => f.entryName)).toEqual(['a/factura.pdf']);
+    });
+  });
+
+  describe('Skipped messages (omitidos)', () => {
+    const attachment = (filename: string, disposition = 'attachment', contentId?: string) => ({
+      filename,
+      headers: [
+        { name: 'Content-Disposition', value: `${disposition}; filename="${filename}"` },
+        ...(contentId ? [{ name: 'Content-ID', value: contentId }] : []),
+      ],
+      body: { attachmentId: `att-${filename}` },
+    });
+    const message = (from: string, ...parts: any[]) => ({
+      data: { payload: { headers: [{ name: 'From', value: from }], parts } },
+    });
+
+    // The second search is the one that excludes PDF/XML/ZIP.
+    function setup(messages: Record<string, ReturnType<typeof message>>, main: string[] = []) {
+      mockList.mockImplementation(async ({ q }) => ({
+        data: { messages: (q.includes('-filename:pdf') ? Object.keys(messages).filter((id) => !main.includes(id)) : main).map((id) => ({ id })) },
+      }));
+      mockGet.mockImplementation(async ({ id }) => messages[id]);
+    }
+
+    test('lists RAR and photo attachments without opening them, even with no invoice messages', async () => {
+      setup({ m1: message('Supplier <supplier@example.com>', attachment('factura.rar'), { parts: [attachment('foto.jpg', 'attachment', '<a@b>')] }) });
+
+      const { omitidos } = await scannerService.scan(defaultScanRequest);
+
+      expect(omitidos).toEqual({
+        correos: [{ messageId: 'm1', senderEmail: 'supplier@example.com', archivos: ['factura.rar', 'foto.jpg'] }],
+        truncated: false,
+      });
+      expect(mockList).toHaveBeenLastCalledWith(expect.objectContaining({
+        q: '(from:supplier@example.com) has:attachment -filename:pdf -filename:xml -filename:zip after:2026/06/01',
+      }));
+      expect(mockGet.mock.calls[0][0].fields).not.toContain('data');
+      expect(mockAttachmentsGet).not.toHaveBeenCalled();
+    });
+
+    test('ignores signature images, unauthorized senders and invoice files', async () => {
+      setup({
+        firma: message('supplier@example.com', attachment('logo.png', 'inline', '<logo>')),
+        similar: message('"supplier@example.com" <otro@evil.com>', attachment('factura.rar')),
+        pdf: message('supplier@example.com', attachment('factura.PDF'), attachment('foto.jpg')),
+      });
+
+      const { omitidos } = await scannerService.scan(defaultScanRequest);
+
+      expect(omitidos).toEqual({ correos: [], truncated: false });
+      expect(mockAttachmentsGet).not.toHaveBeenCalled();
+    });
+
+    test('lists a large inline photo with Content-ID but not a small one (50 KB limit)', async () => {
+      const inline = (filename: string, size?: number) => ({
+        ...attachment(filename, 'inline', `<${filename}>`),
+        body: { size },
+      });
+      setup({
+        m1: message('supplier@example.com',
+          inline('foto.jpg', 2 * 1024 * 1024),
+          inline('borde.jpg', 50 * 1024),
+          inline('logo.png', 50 * 1024 - 1),
+          inline('sin-tamano.png'),
+        ),
+      });
+
+      const { omitidos } = await scannerService.scan(defaultScanRequest);
+
+      expect(omitidos!.correos[0].archivos).toEqual(['foto.jpg', 'borde.jpg']);
+      const { fields } = mockGet.mock.calls[0][0];
+      expect(fields).toContain('filename,headers(name,value),body(size),parts(');
+      expect(fields).not.toContain('data');
+      expect(fields).not.toContain('attachmentId');
+    });
+
+    test('checks at most 100 messages and says there are more', async () => {
+      setup(Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`m${i}`, message('supplier@example.com', attachment('a.rar'))])));
+
+      const { omitidos } = await scannerService.scan(defaultScanRequest);
+
+      expect(omitidos!.correos).toHaveLength(100);
+      expect(omitidos!.truncated).toBe(true);
+      expect(mockGet).toHaveBeenCalledTimes(100);
+    });
+
+    test('returns null and keeps the invoices when the second search fails', async () => {
+      setupGmailAttachmentMock('f.xml', 'text/xml', Buffer.from('<DTE><Documento><Encabezado><Emisor><RUTEmisor>76123456-7</RUTEmisor></Emisor><Totales><MntTotal>10</MntTotal></Totales></Encabezado></Documento></DTE>'));
+      mockList.mockImplementation(async ({ q }) => {
+        if (q.includes('-filename:pdf')) throw new Error('boom');
+        return { data: { messages: [{ id: 'msg-123' }] } };
+      });
+
+      const result = await scannerService.scan(defaultScanRequest);
+
+      expect(result.omitidos).toBeNull();
+      expect(result.facturas).toHaveLength(1);
+    });
+
+    test('propagates a revoked authorization', async () => {
+      mockList.mockImplementation(async ({ q }) => {
+        if (q.includes('-filename:pdf')) throw new Error('invalid_grant');
+        return { data: {} };
+      });
+
+      await expect(scannerService.scan(defaultScanRequest)).rejects.toThrow(GmailReauthRequiredError);
+    });
+
+    test('propagates a cancellation', async () => {
+      const controller = new AbortController();
+      mockList.mockImplementation(async ({ q }) => {
+        if (q.includes('-filename:pdf')) controller.abort();
+        return { data: {} };
+      });
+
+      await expect(scannerService.scan({ ...defaultScanRequest, signal: controller.signal })).rejects.toThrow(/abort/i);
+    });
+
+    test('is empty without suppliers and absent from the sent scan', async () => {
+      const empty = await scannerService.scan({ ...defaultScanRequest, supplierEmails: [] });
+      expect(empty.omitidos).toEqual({ correos: [], truncated: false });
+      expect(mockList).not.toHaveBeenCalled();
+
+      mockList.mockResolvedValue({ data: {} });
+      const sent = await scannerService.scanSent({ authClient: {} as any, clientEmails: ['c@example.com'], sinceDate: '2026-06-01' });
+      expect(sent).not.toHaveProperty('omitidos');
+      expect(mockList).toHaveBeenCalledTimes(1);
     });
   });
 });

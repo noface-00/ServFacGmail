@@ -145,6 +145,14 @@ export interface ScanResult {
   /** Messages answered from the processed-message cache (no Gmail download). */
   cached: number;
   resumen: ScanSummary;
+  /** Received scan only; null when the search failed (unknown, not "none"). */
+  omitidos?: SkippedMail | null;
+}
+
+/** Mail from authorized senders whose attachments the scan does not read (RAR, photos…). */
+export interface SkippedMail {
+  correos: { messageId: string; senderEmail: string; archivos: string[] }[];
+  truncated: boolean;
 }
 
 /** What one message produced; this is what the processed-message cache stores. */
@@ -186,6 +194,15 @@ const PART_FIELDS = Array.from({ length: 8 }).reduce<string>(
   '',
 );
 const MESSAGE_FIELDS = `id,payload(headers(name,value),${PART_FIELDS})`;
+
+const MAX_SKIPPED_MESSAGES = 100;
+// Names, headers and sizes only (never body.data); headers and size tell signature images apart.
+const SKIPPED_FIELDS = `payload(${Array.from({ length: 8 }).reduce<string>(
+  (nested) => `filename,headers(name,value),body(size)${nested && `,parts(${nested})`}`,
+  '',
+)})`;
+// shortcut: a signature of 50 KB or more is listed as skipped and a smaller photo is not, upgrade if users report either.
+const MAX_SIGNATURE_IMAGE_BYTES = 50 * 1024;
 
 /** Limits for ZIP attachments, which are decompressed in memory (zip bomb protection). */
 export const MAX_ZIP_ENTRIES = positiveIntFromEnv('MAX_ZIP_ENTRIES', 50);
@@ -728,14 +745,14 @@ export class ScannerService {
 
   public async scan(req: ScanRequest): Promise<ScanResult> {
     if (!req.supplierEmails || req.supplierEmails.length === 0) {
-      return emptyScanResult();
+      return { ...emptyScanResult(), omitidos: { correos: [], truncated: false } };
     }
 
     // (from:email1 OR from:email2 ...) has:attachment {filename:pdf filename:xml filename:zip} after:YYYY/MM/DD
     const fromList = req.supplierEmails.map((email) => `from:${email}`).join(' OR ');
     const query = `(${fromList}) has:attachment {filename:pdf filename:xml filename:zip}${this.afterQuery(req.sinceDate)}`;
 
-    return this.runScan({
+    const result = await this.runScan({
       authClient: req.authClient,
       query,
       direction: 'received',
@@ -743,6 +760,56 @@ export class ScannerService {
       accountEmail: req.accountEmail,
       signal: req.signal,
     });
+    const skippedQuery = `(${fromList}) has:attachment -filename:pdf -filename:xml -filename:zip${this.afterQuery(req.sinceDate)}`;
+    return { ...result, omitidos: await this.findSkipped(req.authClient, skippedQuery, req.supplierEmails, req.signal) };
+  }
+
+  /** Secondary search: its failure must not lose the invoices, so it returns null. */
+  private async findSkipped(
+    authClient: Auth.OAuth2Client,
+    query: string,
+    authorizedEmails: string[],
+    signal?: AbortSignal,
+  ): Promise<SkippedMail | null> {
+    const authorized = new Set(authorizedEmails.map((email) => email.trim().toLowerCase()));
+    const gmail = google.gmail({ version: 'v1', auth: authClient });
+    try {
+      const { messages, truncated } = await this.listMessages(gmail, query, 'received', signal);
+      const ids = messages.map((m) => m.id).filter((id): id is string => !!id);
+      const found = await mapWithConcurrency(ids.slice(0, MAX_SKIPPED_MESSAGES), SCAN_CONCURRENCY, async (messageId) => {
+        const msg = await withRetry(() => gmail.users.messages.get({ userId: 'me', id: messageId, fields: SKIPPED_FIELDS }), { signal });
+        const header = (part: gmail_v1.Schema$MessagePart | undefined, name: string) =>
+          part?.headers?.filter((h) => h.name?.toLowerCase() === name).map((h) => h.value || '') ?? [];
+        // Same check as processMessage: from: also matches display names.
+        const senders = header(msg.data.payload, 'from').flatMap(headerAddresses);
+        if (!senders.some((address) => authorized.has(address))) return undefined;
+
+        const attachments: gmail_v1.Schema$MessagePart[] = [];
+        const collect = (part: gmail_v1.Schema$MessagePart) => {
+          if (part.filename) attachments.push(part);
+          part.parts?.forEach(collect);
+        };
+        if (msg.data.payload) collect(msg.data.payload);
+        if (attachments.some((part) => /\.(pdf|xml|zip)$/i.test(part.filename!))) return undefined;
+
+        const archivos = attachments
+          .filter((part) => !(
+            header(part, 'content-id').length &&
+            header(part, 'content-disposition').some((v) => /^\s*inline/i.test(v)) &&
+            (part.body?.size ?? 0) < MAX_SIGNATURE_IMAGE_BYTES
+          ))
+          .map((part) => part.filename!);
+        return archivos.length ? { messageId, senderEmail: senders[0], archivos } : undefined;
+      });
+      signal?.throwIfAborted();
+      const correos = found.filter((correo) => correo !== undefined);
+      console.log(`${correos.length} correos omitidos`);
+      return { correos, truncated: truncated || ids.length > MAX_SKIPPED_MESSAGES };
+    } catch (err) {
+      if (err instanceof GmailReauthRequiredError || signal?.aborted) throw err;
+      console.error('Failed to check for skipped messages:', err);
+      return null;
+    }
   }
 
   public async scanSent(req: ScanSentRequest): Promise<ScanResult> {
