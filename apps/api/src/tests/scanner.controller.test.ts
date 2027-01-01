@@ -217,7 +217,8 @@ describe('ScannerController Integration Tests', () => {
         },
       ];
 
-      mockScan.mockResolvedValue({ facturas: mockResult, fallidas: [], truncated: false });
+      const omitidos = { correos: [{ messageId: 'm1', senderEmail: 'supplier@test.com', archivos: ['a.rar'] }], truncated: false };
+      mockScan.mockResolvedValue({ facturas: mockResult, fallidas: [], truncated: false, omitidos });
 
       const response = await request(app)
         .post('/scan')
@@ -236,6 +237,7 @@ describe('ScannerController Integration Tests', () => {
         count: mockResult.length,
         fallidas: [],
         truncated: false,
+        omitidos,
       });
       expect(mockGetAuthorizedClient).toHaveBeenCalledWith('compras@empresa.com');
       expect(mockScan).toHaveBeenCalledWith({

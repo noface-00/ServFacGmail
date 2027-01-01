@@ -229,9 +229,15 @@ Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `su
     "resumen": {
       "mensajes": 1, "xml": 1, "pdf": 0, "needsReview": 0,
       "duplicados": 0, "cached": 0, "fallidas": 0, "fallidasPorTipo": {}
+    },
+    "omitidos": {
+      "correos": [{ "messageId": "18f5...", "senderEmail": "proveedor1@mail.com", "archivos": ["factura.rar"] }],
+      "truncated": false
     }
   }
   ```
+
+* **`omitidos`** (solo `/scan`): correos de los remitentes autorizados, desde `sinceDate`, con adjuntos pero sin ningún PDF, XML ni ZIP (RAR, fotos…). Solo se leen los nombres de los adjuntos, no se abren ni se guardan. Las imágenes de firma (inline con `Content-ID`) no cuentan. Revisa como máximo 100 correos (`truncated: true` si hay más). `null` significa que no se pudo comprobar.
 
 * **Calidad y eficiencia del escaneo** (igual en `/scan-sent`):
   * **Caché:** cada mensaje ya procesado se guarda en PostgreSQL (`ProcessedMessage`, por cuenta y dirección). En un reescaneo solo se descargan los mensajes nuevos; `cached` dice cuántos vinieron de la caché. Los fallos transitorios de Gmail no se guardan, así que esos mensajes se reintentan en el siguiente escaneo. Al desconectar la cuenta, su caché se borra.
