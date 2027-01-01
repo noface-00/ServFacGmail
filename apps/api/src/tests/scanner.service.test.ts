@@ -1872,6 +1872,29 @@ describe('ScannerService', () => {
       expect(mockAttachmentsGet).not.toHaveBeenCalled();
     });
 
+    test('lists a large inline photo with Content-ID but not a small one (50 KB limit)', async () => {
+      const inline = (filename: string, size?: number) => ({
+        ...attachment(filename, 'inline', `<${filename}>`),
+        body: { size },
+      });
+      setup({
+        m1: message('supplier@example.com',
+          inline('foto.jpg', 2 * 1024 * 1024),
+          inline('borde.jpg', 50 * 1024),
+          inline('logo.png', 50 * 1024 - 1),
+          inline('sin-tamano.png'),
+        ),
+      });
+
+      const { omitidos } = await scannerService.scan(defaultScanRequest);
+
+      expect(omitidos!.correos[0].archivos).toEqual(['foto.jpg', 'borde.jpg']);
+      const { fields } = mockGet.mock.calls[0][0];
+      expect(fields).toContain('filename,headers(name,value),body(size),parts(');
+      expect(fields).not.toContain('data');
+      expect(fields).not.toContain('attachmentId');
+    });
+
     test('checks at most 100 messages and says there are more', async () => {
       setup(Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`m${i}`, message('supplier@example.com', attachment('a.rar'))])));
 

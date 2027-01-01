@@ -237,7 +237,7 @@ Busca en Gmail solo los correos **enviados por las empresas autorizadas** en `su
   }
   ```
 
-* **`omitidos`** (solo `/scan`): correos de los remitentes autorizados, desde `sinceDate`, con adjuntos pero sin ningún PDF, XML ni ZIP (RAR, fotos…). Solo se leen los nombres de los adjuntos, no se abren ni se guardan. Las imágenes de firma (inline con `Content-ID`) no cuentan. Revisa como máximo 100 correos (`truncated: true` si hay más). `null` significa que no se pudo comprobar.
+* **`omitidos`** (solo `/scan`): correos de los remitentes autorizados, desde `sinceDate`, con adjuntos pero sin ningún PDF, XML ni ZIP (RAR, fotos…). Solo se leen los nombres y el tamaño de los adjuntos, no se abren ni se guardan. Las imágenes de firma (inline con `Content-ID` y de menos de 50 KB) no cuentan; una foto inline de 50 KB o más sí se lista. Revisa como máximo 100 correos (`truncated: true` si hay más). `null` significa que no se pudo comprobar.
 
 * **Calidad y eficiencia del escaneo** (igual en `/scan-sent`):
   * **Caché:** cada mensaje ya procesado se guarda en PostgreSQL (`ProcessedMessage`, por cuenta y dirección). En un reescaneo solo se descargan los mensajes nuevos; `cached` dice cuántos vinieron de la caché. Los fallos transitorios de Gmail no se guardan, así que esos mensajes se reintentan en el siguiente escaneo. Al desconectar la cuenta, su caché se borra.

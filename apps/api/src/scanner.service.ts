@@ -196,11 +196,13 @@ const PART_FIELDS = Array.from({ length: 8 }).reduce<string>(
 const MESSAGE_FIELDS = `id,payload(headers(name,value),${PART_FIELDS})`;
 
 const MAX_SKIPPED_MESSAGES = 100;
-// Names and headers only (never body.data); the part headers tell signature images apart.
+// Names, headers and sizes only (never body.data); headers and size tell signature images apart.
 const SKIPPED_FIELDS = `payload(${Array.from({ length: 8 }).reduce<string>(
-  (nested) => `filename,headers(name,value)${nested && `,parts(${nested})`}`,
+  (nested) => `filename,headers(name,value),body(size)${nested && `,parts(${nested})`}`,
   '',
 )})`;
+// shortcut: a signature of 50 KB or more is listed as skipped and a smaller photo is not, upgrade if users report either.
+const MAX_SIGNATURE_IMAGE_BYTES = 50 * 1024;
 
 /** Limits for ZIP attachments, which are decompressed in memory (zip bomb protection). */
 export const MAX_ZIP_ENTRIES = positiveIntFromEnv('MAX_ZIP_ENTRIES', 50);
@@ -791,7 +793,11 @@ export class ScannerService {
         if (attachments.some((part) => /\.(pdf|xml|zip)$/i.test(part.filename!))) return undefined;
 
         const archivos = attachments
-          .filter((part) => !(header(part, 'content-id').length && header(part, 'content-disposition').some((v) => /^\s*inline/i.test(v))))
+          .filter((part) => !(
+            header(part, 'content-id').length &&
+            header(part, 'content-disposition').some((v) => /^\s*inline/i.test(v)) &&
+            (part.body?.size ?? 0) < MAX_SIGNATURE_IMAGE_BYTES
+          ))
           .map((part) => part.filename!);
         return archivos.length ? { messageId, senderEmail: senders[0], archivos } : undefined;
       });
